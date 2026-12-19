@@ -1,0 +1,370 @@
+import { DatabaseSync } from "node:sqlite";
+import path from "node:path";
+import { DIRS, ensureStorageDirs } from "./paths";
+import type {
+  AICharacter,
+  AIOutfit,
+  BrandLogo,
+  ExportedVideoRecord,
+  ExportPlatformPresetId,
+  ProductItem,
+  TtsProviderId,
+  VideoProject,
+  VideoProviderId,
+} from "../shared/types";
+import { DEFAULT_VOICE_ID } from "../shared/catalogs";
+
+ensureStorageDirs();
+
+const DB_PATH = path.join(DIRS.db, "ai_video_ads_vn.sqlite");
+export const db = new DatabaseSync(DB_PATH);
+
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+
+  CREATE TABLE IF NOT EXISTS characters (
+    id TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    is_favorite INTEGER NOT NULL DEFAULT 0,
+    is_custom INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS outfits (
+    id TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    collection_name TEXT NOT NULL,
+    is_favorite INTEGER NOT NULL DEFAULT 0,
+    is_custom INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS products (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    brand_name TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS logos (
+    id TEXT PRIMARY KEY,
+    sha256_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS exports (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS kv_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS designed_voices_cache (
+    cache_key TEXT PRIMARY KEY,
+    remote_voice_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+`);
+
+export interface ServerAccountConfig {
+  businessName: string;
+  defaultBrandName: string;
+  defaultHotline: string;
+  defaultAddress: string;
+  defaultWebsite: string;
+  defaultVoiceId: string;
+  defaultPlatformId: ExportPlatformPresetId;
+  defaultVideoProvider: VideoProviderId;
+  defaultTtsProvider: TtsProviderId;
+  maxQueueConcurrency: number;
+  autoRetryLimit: number;
+  geminiApiKey: string;
+  vieneuApiKey: string;
+  klingApiKey: string;
+}
+
+const DEFAULT_CONFIG: ServerAccountConfig = {
+  businessName: "Doanh nghiệp Việt Nam",
+  defaultBrandName: "Thương Hiệu Việt",
+  defaultHotline: "0901 234 567",
+  defaultAddress: "128 Phố Huế, Quận Hai Bà Trưng, Hà Nội",
+  defaultWebsite: "thuonghieuviet.vn",
+  defaultVoiceId: DEFAULT_VOICE_ID,
+  defaultPlatformId: "tiktok-9-16",
+  defaultVideoProvider: "gemini-omni",
+  defaultTtsProvider: "vieneu",
+  maxQueueConcurrency: 2,
+  autoRetryLimit: 2,
+  geminiApiKey: "",
+  vieneuApiKey: "",
+  klingApiKey: "",
+};
+
+export function getServerConfig(): ServerAccountConfig {
+  const row = db
+    .prepare("SELECT value FROM kv_settings WHERE key = ?")
+    .get("server_account_config") as { value: string } | undefined;
+  const saved = row ? (JSON.parse(row.value) as Partial<ServerAccountConfig>) : {};
+  const validTts: TtsProviderId =
+    saved.defaultTtsProvider === "gemini" || saved.defaultTtsProvider === "vieneu"
+      ? saved.defaultTtsProvider
+      : DEFAULT_CONFIG.defaultTtsProvider;
+
+  return {
+    ...DEFAULT_CONFIG,
+    ...saved,
+    defaultTtsProvider: validTts,
+    geminiApiKey: saved.geminiApiKey || process.env.GEMINI_API_KEY || "",
+    vieneuApiKey: saved.vieneuApiKey || process.env.VIENEU_API_KEY || "",
+    klingApiKey: saved.klingApiKey || process.env.KLING_API_KEY || "",
+  };
+}
+
+export function saveServerConfig(patch: Partial<ServerAccountConfig>): ServerAccountConfig {
+  const row = db
+    .prepare("SELECT value FROM kv_settings WHERE key = ?")
+    .get("server_account_config") as { value: string } | undefined;
+  const existing = row ? (JSON.parse(row.value) as Partial<ServerAccountConfig>) : {};
+  const merged: ServerAccountConfig = {
+    ...DEFAULT_CONFIG,
+    ...existing,
+    ...patch,
+  };
+  db.prepare(
+    "INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  ).run("server_account_config", JSON.stringify(merged));
+  return getServerConfig();
+}
+
+export function maskSecret(secret: string): string {
+  const clean = (secret || "").trim();
+  if (!clean) return "";
+  if (clean.length <= 8) return "••••••••";
+  return `${clean.slice(0, 4)}••••••••${clean.slice(-4)}`;
+}
+
+// Characters CRUD
+export function listCharacters(): AICharacter[] {
+  const rows = db
+    .prepare("SELECT data_json FROM characters ORDER BY is_favorite DESC, is_custom DESC, created_at ASC")
+    .all() as { data_json: string }[];
+  return rows.map((r) => JSON.parse(r.data_json) as AICharacter);
+}
+
+export function getCharacterById(id: string): AICharacter | null {
+  const row = db.prepare("SELECT data_json FROM characters WHERE id = ?").get(id) as
+    | { data_json: string }
+    | undefined;
+  return row ? (JSON.parse(row.data_json) as AICharacter) : null;
+}
+
+export function upsertCharacter(item: AICharacter): AICharacter {
+  db.prepare(
+    `INSERT INTO characters (id, category, is_favorite, is_custom, created_at, data_json)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       category = excluded.category,
+       is_favorite = excluded.is_favorite,
+       is_custom = excluded.is_custom,
+       data_json = excluded.data_json`
+  ).run(
+    item.id,
+    item.category,
+    item.isFavorite ? 1 : 0,
+    item.isCustom ? 1 : 0,
+    item.createdAt,
+    JSON.stringify(item)
+  );
+  return item;
+}
+
+export function deleteCharacter(id: string): void {
+  db.prepare("DELETE FROM characters WHERE id = ?").run(id);
+}
+
+// Outfits CRUD
+export function listOutfits(): AIOutfit[] {
+  const rows = db
+    .prepare("SELECT data_json FROM outfits ORDER BY is_favorite DESC, is_custom DESC, created_at ASC")
+    .all() as { data_json: string }[];
+  return rows.map((r) => JSON.parse(r.data_json) as AIOutfit);
+}
+
+export function getOutfitById(id: string): AIOutfit | null {
+  const row = db.prepare("SELECT data_json FROM outfits WHERE id = ?").get(id) as
+    | { data_json: string }
+    | undefined;
+  return row ? (JSON.parse(row.data_json) as AIOutfit) : null;
+}
+
+export function upsertOutfit(item: AIOutfit): AIOutfit {
+  db.prepare(
+    `INSERT INTO outfits (id, category, collection_name, is_favorite, is_custom, created_at, data_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       category = excluded.category,
+       collection_name = excluded.collection_name,
+       is_favorite = excluded.is_favorite,
+       is_custom = excluded.is_custom,
+       data_json = excluded.data_json`
+  ).run(
+    item.id,
+    item.category,
+    item.collectionName,
+    item.isFavorite ? 1 : 0,
+    item.isCustom ? 1 : 0,
+    item.createdAt,
+    JSON.stringify(item)
+  );
+  return item;
+}
+
+export function deleteOutfit(id: string): void {
+  db.prepare("DELETE FROM outfits WHERE id = ?").run(id);
+}
+
+// Products CRUD
+export function listProducts(): ProductItem[] {
+  const rows = db
+    .prepare("SELECT data_json FROM products ORDER BY updated_at DESC")
+    .all() as { data_json: string }[];
+  return rows.map((r) => JSON.parse(r.data_json) as ProductItem);
+}
+
+export function getProductById(id: string): ProductItem | null {
+  const row = db.prepare("SELECT data_json FROM products WHERE id = ?").get(id) as
+    | { data_json: string }
+    | undefined;
+  return row ? (JSON.parse(row.data_json) as ProductItem) : null;
+}
+
+export function upsertProduct(item: ProductItem): ProductItem {
+  db.prepare(
+    `INSERT INTO products (id, name, brand_name, updated_at, data_json)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       name = excluded.name,
+       brand_name = excluded.brand_name,
+       updated_at = excluded.updated_at,
+       data_json = excluded.data_json`
+  ).run(item.id, item.name, item.brandName, item.updatedAt, JSON.stringify(item));
+  return item;
+}
+
+export function deleteProduct(id: string): void {
+  db.prepare("DELETE FROM products WHERE id = ?").run(id);
+}
+
+// Logos CRUD
+export function listLogos(): BrandLogo[] {
+  const rows = db
+    .prepare("SELECT data_json FROM logos ORDER BY created_at DESC")
+    .all() as { data_json: string }[];
+  return rows.map((r) => JSON.parse(r.data_json) as BrandLogo);
+}
+
+export function getLogoById(id: string): BrandLogo | null {
+  const row = db.prepare("SELECT data_json FROM logos WHERE id = ?").get(id) as
+    | { data_json: string }
+    | undefined;
+  return row ? (JSON.parse(row.data_json) as BrandLogo) : null;
+}
+
+export function upsertLogo(item: BrandLogo): BrandLogo {
+  db.prepare(
+    `INSERT INTO logos (id, sha256_hash, created_at, data_json)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       sha256_hash = excluded.sha256_hash,
+       data_json = excluded.data_json`
+  ).run(item.id, item.sha256Hash, item.createdAt, JSON.stringify(item));
+  return item;
+}
+
+export function deleteLogo(id: string): void {
+  db.prepare("DELETE FROM logos WHERE id = ?").run(id);
+}
+
+// Projects CRUD
+export function listProjects(): VideoProject[] {
+  const rows = db
+    .prepare("SELECT data_json FROM projects ORDER BY updated_at DESC")
+    .all() as { data_json: string }[];
+  return rows.map((r) => JSON.parse(r.data_json) as VideoProject);
+}
+
+export function getProjectById(id: string): VideoProject | null {
+  const row = db.prepare("SELECT data_json FROM projects WHERE id = ?").get(id) as
+    | { data_json: string }
+    | undefined;
+  return row ? (JSON.parse(row.data_json) as VideoProject) : null;
+}
+
+export function upsertProject(item: VideoProject): VideoProject {
+  item.updatedAt = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO projects (id, status, updated_at, created_at, data_json)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       status = excluded.status,
+       updated_at = excluded.updated_at,
+       data_json = excluded.data_json`
+  ).run(item.id, item.status, item.updatedAt, item.createdAt, JSON.stringify(item));
+  return item;
+}
+
+export function deleteProject(id: string): void {
+  db.prepare("DELETE FROM exports WHERE project_id = ?").run(id);
+  db.prepare("DELETE FROM projects WHERE id = ?").run(id);
+}
+
+// Exports CRUD
+export function listExports(): ExportedVideoRecord[] {
+  const rows = db
+    .prepare("SELECT data_json FROM exports ORDER BY created_at DESC")
+    .all() as { data_json: string }[];
+  return rows.map((r) => JSON.parse(r.data_json) as ExportedVideoRecord);
+}
+
+export function insertExportRecord(item: ExportedVideoRecord): ExportedVideoRecord {
+  db.prepare(
+    `INSERT INTO exports (id, project_id, created_at, data_json)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json`
+  ).run(item.id, item.projectId, item.createdAt, JSON.stringify(item));
+  return item;
+}
+
+// Designed Voices Cache
+export function getCachedDesignedVoice(cacheKey: string): string | null {
+  const row = db
+    .prepare("SELECT remote_voice_id FROM designed_voices_cache WHERE cache_key = ?")
+    .get(cacheKey) as { remote_voice_id: string } | undefined;
+  return row ? row.remote_voice_id : null;
+}
+
+export function setCachedDesignedVoice(cacheKey: string, remoteVoiceId: string): void {
+  db.prepare(
+    `INSERT INTO designed_voices_cache (cache_key, remote_voice_id, created_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(cache_key) DO UPDATE SET remote_voice_id = excluded.remote_voice_id`
+  ).run(cacheKey, remoteVoiceId, new Date().toISOString());
+}

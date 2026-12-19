@@ -1,0 +1,26 @@
+# Dependencies & Build outputs
+node_modules/
+dist/
+
+# Environment & Secrets (NEVER commit API keys)
+.env
+.env.*
+!.env.example
+
+# Runtime SQLite database (contains saved server API keys) & local media storage
+storage/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+
+# Logs & OS metadata
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
