@@ -266,6 +266,14 @@ export async function createAppServer() {
 
   app.use(securityHeadersMiddleware);
   app.use(corsMiddleware);
+  // Chặn các đường dẫn có dấu gạch chéo kép ở đầu (VD: //api/..., //storage/...) để tránh lệch chuẩn hóa proxy / SPA fallback
+  app.use((req, res, next) => {
+    if (req.url.startsWith("//")) {
+      res.status(400).json({ error: "Đường dẫn yêu cầu không hợp lệ." });
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: "15mb" }));
 
   // Giới hạn tốc độ yêu cầu theo từng nhóm endpoint

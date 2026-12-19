@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { DIRS, STORAGE_DIR, ensureStorageDirs } from "./paths";
+import { decryptSecret, encryptSecret, isEncryptedSecret } from "./crypto";
 import type {
   AICharacter,
   AIOutfit,
@@ -285,7 +286,11 @@ export interface SecretCipher {
 const SECRET_CONFIG_KEYS = ["geminiApiKey", "vieneuApiKey", "klingApiKey"] as const;
 type SecretConfigKey = (typeof SECRET_CONFIG_KEYS)[number];
 
-let secretCipher: SecretCipher | null = null;
+let secretCipher: SecretCipher | null = {
+  encrypt: encryptSecret,
+  decrypt: decryptSecret,
+  isEncrypted: isEncryptedSecret,
+};
 
 export function configureSecretCipher(cipher: SecretCipher): void {
   secretCipher = cipher;
