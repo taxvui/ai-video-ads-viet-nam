@@ -42,7 +42,7 @@ jobs:
 
       - name: Secret pattern scan (chặn lộ khóa API trong mã nguồn)
         run: |
-          if git grep -n -E 'AIza[0-9A-Za-z_-]{30,}|sk-[0-9A-Za-z_-]{20,}|vn_sk_[0-9A-Za-z_-]{10,}|ghp_[0-9A-Za-z]{20,}|AKIA[0-9A-Z]{16}' -- ':!package-lock.json' ':!.github/workflows/ci.yml'; then
+          if git grep -n -E 'AIza[0-9A-Za-z_-]{30,}|sk-[0-9A-Za-z_-]{20,}|vn_sk_[0-9A-Za-z_-]{10,}|ghp_[0-9A-Za-z]{20,}|AKIA[0-9A-Z]{16}|sb_secret_[0-9A-Za-z_-]{16,}' -- ':!package-lock.json' ':!.github/workflows/ci.yml'; then
             echo "::error::Phát hiện mẫu khóa bí mật trong mã nguồn đã track!"
             exit 1
           fi

@@ -12,18 +12,20 @@ import {
   toLocalPathFromStorageKey,
 } from "../storageAdapter";
 import {
+  buildPgPoolConfig,
   deleteProject,
   releaseProjectLease,
+  toPgSql,
   tryAcquireProjectLease,
   upsertProject,
 } from "../db";
 import type { VideoProject } from "../../shared/types";
 
 async function runVercelReadinessTests() {
-  console.log("=== KIỂM THỬ SẴN SÀNG TRIỂN KHAI VERCEL ===");
+  console.log("=== KIỂM THỬ SẴN SÀNG TRIỂN KHAI VERCEL (SUPABASE / TURSO / BLOB) ===");
 
-  // 1. Xác minh cấu hình vercel.json
-  console.log("1. Kiểm tra vercel.json & bản dựng dist/client/index.html...");
+  // 1. Xác minh cấu hình vercel.json & bundle api/index.mjs
+  console.log("1. Kiểm tra vercel.json, dist/client/index.html & api/index.mjs...");
   const vercelJsonPath = path.join(ROOT_DIR, "vercel.json");
   assert.ok(fs.existsSync(vercelJsonPath), "Phải tồn tại vercel.json");
   const vercelCfg = JSON.parse(fs.readFileSync(vercelJsonPath, "utf8")) as {
@@ -36,14 +38,35 @@ async function runVercelReadinessTests() {
   assert.ok(rewrites.some((r) => r.source.includes("/api/") && r.destination === "/api/index"), "Phải rewrite /api/* -> /api/index");
   assert.ok(rewrites.some((r) => r.source.includes("/storage/") && r.destination === "/api/index"), "Phải rewrite /storage/* -> /api/index");
   assert.ok(rewrites.some((r) => r.destination === "/index.html"), "Phải có SPA fallback rewrite về /index.html");
-  assert.ok((vercelCfg.functions?.["api/index.ts"]?.maxDuration ?? 0) >= 60, "Phải cấu hình maxDuration cho api/index.ts");
+  assert.ok((vercelCfg.functions?.["api/index.mjs"]?.maxDuration ?? 0) >= 60, "Phải cấu hình maxDuration cho api/index.mjs");
 
   const builtIndex = path.join(ROOT_DIR, "dist", "client", "index.html");
   assert.ok(fs.existsSync(builtIndex), "Phải tồn tại dist/client/index.html sau npm run build");
-  console.log("   -> vercel.json & dist/client/index.html: PASS");
+  const bundledApi = path.join(ROOT_DIR, "api", "index.mjs");
+  assert.ok(fs.existsSync(bundledApi), "Phải tồn tại api/index.mjs sau npm run build");
+  console.log("   -> vercel.json, dist/client/index.html & api/index.mjs: PASS");
 
-  // 2. Kiểm tra storageAdapter (chuẩn hóa khóa, chặn path traversal, put/read/delete)
-  console.log("2. Kiểm tra storageAdapter (cục bộ & chống path traversal)...");
+  // 2. Kiểm tra bộ chuyển đổi SQL PostgreSQL/Supabase
+  console.log("2. Kiểm tra toPgSql & buildPgPoolConfig (Supabase Pooler TLS)...");
+  assert.equal(
+    toPgSql("SELECT * FROM projects WHERE id = ? AND status = ? AND note = 'is it ok?'"),
+    "SELECT * FROM projects WHERE id = $1 AND status = $2 AND note = 'is it ok?'"
+  );
+  assert.equal(
+    toPgSql("INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"),
+    "INSERT INTO kv_settings (key, value) VALUES ($1, $2) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  );
+  const poolCfg = buildPgPoolConfig(
+    "postgres://demo_user:demo_pass@pooler.supabase.com:6543/postgres?sslmode=require&supa=base-pooler.x&pgbouncer=true"
+  );
+  assert.equal(poolCfg.ssl?.rejectUnauthorized, false, "Supabase Pooler phải bật SSL tương thích");
+  assert.ok(!poolCfg.connectionString.includes("sslmode="), "Phải tách sslmode libpq khỏi URL node-postgres");
+  assert.ok(!poolCfg.connectionString.includes("pgbouncer="), "Phải tách pgbouncer libpq khỏi URL node-postgres");
+  assert.ok(!poolCfg.connectionString.includes("supa="), "Phải tách supa param khỏi URL node-postgres");
+  console.log("   -> toPgSql & buildPgPoolConfig: PASS");
+
+  // 3. Kiểm tra storageAdapter (chuẩn hóa khóa, chặn path traversal, put/read/delete)
+  console.log("3. Kiểm tra storageAdapter (cục bộ & chống path traversal)...");
   assert.equal(normalizeStorageKey("/storage/uploads/products/a.png"), "uploads/products/a.png");
   assert.equal(normalizeStorageKey("uploads/../db/secret.sqlite"), "uploads/db/secret.sqlite");
   const testKey = "temp/vercel_adapter_smoke.txt";
@@ -58,8 +81,8 @@ async function runVercelReadinessTests() {
   assert.equal(await readStorageObject(testKey), null, "Sau khi xóa không còn tệp");
   console.log("   -> storageAdapter roundtrip & an toàn đường dẫn: PASS");
 
-  // 3. Kiểm tra khóa lease dự án trong DB (chống chạy trùng giữa các serverless invocation)
-  console.log("3. Kiểm tra khóa lease dự án (chống chạy trùng đa instance)...");
+  // 4. Kiểm tra khóa lease dự án trong DB (chống chạy trùng giữa các serverless invocation)
+  console.log("4. Kiểm tra khóa lease dự án (chống chạy trùng đa instance)...");
   const leaseProjectId = "prj-vercel-lease-test";
   try {
     await upsertProject({
@@ -149,13 +172,15 @@ async function runVercelReadinessTests() {
   }
   console.log("   -> Khóa lease đa instance: PASS");
 
-  // 4. Chạy thử handler api/index.ts trong tiến trình con với VERCEL=1
-  console.log("4. Kiểm tra api/index.ts ở chế độ VERCEL=1 (isolated subprocess)...");
+  // 5. Chạy trực tiếp bản đóng gói thuần Node ESM api/index.mjs (KHÔNG qua tsx) ở chế độ VERCEL=1
+  console.log("5. Kiểm tra api/index.mjs thuần ESM (VERCEL=1, giống hệt runtime Vercel)...");
   const tmpStorage = path.join(os.tmpdir(), `adv-vercel-test-${Date.now()}`);
   const probeScript = `
     import http from "node:http";
     import assert from "node:assert/strict";
-    import handler from "./api/index.ts";
+    import handler, { config } from "./api/index.mjs";
+
+    assert.equal(config.maxDuration, 300);
 
     const server = http.createServer((req, res) => {
       handler(req, res).catch((err) => {
@@ -173,7 +198,7 @@ async function runVercelReadinessTests() {
       assert.equal(hRes.status, 200, "Health endpoint phải trả 200");
       const h = await hRes.json();
       assert.equal(h.runtime, "vercel-serverless");
-      assert.equal(h.vercelReady, false, "Thiếu Turso/Blob/APP_ENCRYPTION_KEY thì vercelReady phải false (trung thực)");
+      assert.equal(h.vercelReady, false, "Thiếu Supabase/Turso/Blob/APP_ENCRYPTION_KEY thì vercelReady phải false (trung thực)");
       assert.ok(Array.isArray(h.warnings) && h.warnings.length === 3, "Phải liệt kê đủ 3 cảnh báo thiếu biến môi trường Vercel");
 
       const dbRes = await fetch(base + "/storage/db/ai_video_ads_vn.sqlite");
@@ -189,7 +214,7 @@ async function runVercelReadinessTests() {
       });
       assert.equal(stepRes.status, 401, "Chặn /api/internal/queue/step khi thiếu CRON_SECRET");
 
-      console.log("VERCEL_HANDLER_OK");
+      console.log("VERCEL_BUNDLE_OK");
     } finally {
       server.close();
       process.exit(0);
@@ -197,7 +222,7 @@ async function runVercelReadinessTests() {
   `;
   const run = spawnSync(
     process.execPath,
-    ["--import", "tsx", "--input-type=module", "-e", probeScript],
+    ["--input-type=module", "-e", probeScript],
     {
       cwd: ROOT_DIR,
       encoding: "utf8",
@@ -207,6 +232,14 @@ async function runVercelReadinessTests() {
         VERCEL_ENV: "production",
         NODE_ENV: "production",
         STORAGE_DIR: tmpStorage,
+        POSTGRES_URL: "",
+        POSTGRES_PRISMA_URL: "",
+        POSTGRES_URL_NON_POOLING: "",
+        DATABASE_URL: "",
+        SUPABASE_URL: "",
+        NEXT_PUBLIC_SUPABASE_URL: "",
+        SUPABASE_SERVICE_ROLE_KEY: "",
+        SUPABASE_SECRET_KEY: "",
         TURSO_DATABASE_URL: "",
         TURSO_AUTH_TOKEN: "",
         BLOB_READ_WRITE_TOKEN: "",
@@ -224,10 +257,58 @@ async function runVercelReadinessTests() {
   assert.equal(
     run.status,
     0,
-    `Kiểm thử handler Vercel thất bại (exit=${run.status}):\nSTDOUT: ${run.stdout}\nSTDERR: ${run.stderr}`
+    `Kiểm thử bundle api/index.mjs thất bại (exit=${run.status}):\nSTDOUT: ${run.stdout}\nSTDERR: ${run.stderr}`
   );
-  assert.ok(run.stdout.includes("VERCEL_HANDLER_OK"), `Thiếu xác nhận VERCEL_HANDLER_OK:\n${run.stdout}`);
-  console.log("   -> api/index.ts (VERCEL=1, health, security allowlist, internal queue auth): PASS");
+  assert.ok(run.stdout.includes("VERCEL_BUNDLE_OK"), `Thiếu xác nhận VERCEL_BUNDLE_OK:\n${run.stdout}`);
+  console.log("   -> api/index.mjs thuần ESM (VERCEL=1, health, security allowlist, internal queue auth): PASS");
+
+  // 6. Kiểm tra api/index.mjs trả JSON 500 rõ ràng khi Postgres không kết nối được (không HTML crash)
+  console.log("6. Kiểm tra xử lý lỗi kết nối Postgres trả JSON 500 có cấu trúc...");
+  const pgFailScript = `
+    import http from "node:http";
+    import assert from "node:assert/strict";
+    import handler from "./api/index.mjs";
+
+    const server = http.createServer((req, res) => {
+      handler(req, res).catch((err) => {
+        res.statusCode = 500;
+        res.end(String(err));
+      });
+    });
+
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const port = server.address().port;
+    try {
+      const res = await fetch("http://127.0.0.1:" + port + "/api/health");
+      assert.equal(res.status, 500);
+      assert.match(res.headers.get("content-type") || "", /application\\/json/);
+      const body = await res.json();
+      assert.equal(body.runtime, "vercel-serverless");
+      assert.ok(typeof body.error === "string" && body.error.length > 0);
+      console.log("PG_ERROR_JSON_OK");
+    } finally {
+      server.close();
+      process.exit(0);
+    }
+  `;
+  const pgFailRun = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", pgFailScript],
+    {
+      cwd: ROOT_DIR,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        VERCEL: "1",
+        NODE_ENV: "production",
+        POSTGRES_URL: "postgres://nobody:nopass@127.0.0.1:1/postgres",
+      },
+      timeout: 15_000,
+    }
+  );
+  assert.equal(pgFailRun.status, 0, `Kiểm thử JSON 500 thất bại:\nSTDOUT: ${pgFailRun.stdout}\nSTDERR: ${pgFailRun.stderr}`);
+  assert.ok(pgFailRun.stdout.includes("PG_ERROR_JSON_OK"));
+  console.log("   -> Lỗi kết nối DB trả JSON 500 có cấu trúc: PASS");
 
   console.log("\nTẤT CẢ KIỂM THỬ SẴN SÀNG VERCEL ĐÃ ĐẠT (PASS)!");
 }

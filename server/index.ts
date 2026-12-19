@@ -10,7 +10,7 @@ import { DIRS, IS_VERCEL, ROOT_DIR, STORAGE_DIR, ensureStorageDirs, toStoragePub
 import {
   deleteStorageObject,
   getStorageDriverInfo,
-  isBlobStorageEnabled,
+  isRemoteStorageEnabled,
   persistLocalFileToStorage,
   readStorageObject,
 } from "./storageAdapter";
@@ -224,7 +224,7 @@ async function saveUploadedImageNormalized(
   }
   const filePath = path.join(destDir, `${prefix}_${uuidv4().slice(0, 8)}.png`);
   await sharp(buffer).rotate().png().toFile(filePath);
-  if (isBlobStorageEnabled()) {
+  if (isRemoteStorageEnabled()) {
     await persistLocalFileToStorage(filePath, "image/png");
   }
   return {
@@ -259,7 +259,18 @@ export async function createAppServer() {
   }
 
   initAdminAuth();
-  await initializeSeedData();
+  try {
+    await initializeSeedData();
+  } catch (err) {
+    if (IS_VERCEL) {
+      console.warn(
+        "[Vercel Seed] Bỏ qua lỗi khởi tạo ảnh/nhạc mẫu khi cold start:",
+        safeErrorText(err, "unknown")
+      );
+    } else {
+      throw err;
+    }
+  }
 
   const recoveredJobs = IS_VERCEL
     ? 0
@@ -331,10 +342,14 @@ export async function createAppServer() {
     const warnings: string[] = [];
     if (IS_VERCEL) {
       if (!dbDriver.persistent) {
-        warnings.push("Thiếu TURSO_DATABASE_URL (cơ sở dữ liệu đang chạy tạm trên /tmp).");
+        warnings.push(
+          "Thiếu POSTGRES_URL (Supabase) hoặc TURSO_DATABASE_URL (cơ sở dữ liệu đang chạy tạm trên /tmp)."
+        );
       }
       if (!storageDriver.persistent) {
-        warnings.push("Thiếu BLOB_READ_WRITE_TOKEN (tệp tải lên và video đang lưu tạm trên /tmp).");
+        warnings.push(
+          "Thiếu SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY hoặc BLOB_READ_WRITE_TOKEN (tệp tải lên và video đang lưu tạm trên /tmp)."
+        );
       }
       if (!encryptionKeyConfigured) {
         warnings.push("Thiếu APP_ENCRYPTION_KEY (khóa mã hóa API chưa cố định giữa các cold start).");
@@ -1915,7 +1930,10 @@ export async function createAppServer() {
       res.sendFile(path.join(distClientDir, "index.html"));
     });
   } else {
-    const { createServer: createViteServer } = await import("vite");
+    const vitePkg = "vite";
+    const { createServer: createViteServer } = (await import(
+      /* @vite-ignore */ vitePkg
+    )) as typeof import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -1935,7 +1953,7 @@ const isEntrypoint =
     process.argv[1].endsWith("server\\index.ts") ||
     process.argv[1].endsWith("server/index.ts"));
 
-if (isEntrypoint) {
+if (isEntrypoint && !IS_VERCEL) {
   const port = Number(process.env.PORT) || 3000;
   createAppServer()
     .then((app) => {

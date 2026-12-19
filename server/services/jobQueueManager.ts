@@ -337,8 +337,8 @@ class VideoJobQueueManager {
       if (!dbInfo.persistent || !storageInfo.persistent) {
         project.status = "tam-dung-chua-ket-noi-api";
         project.errorMessage =
-          "Môi trường Vercel Serverless cần cấu hình đầy đủ TURSO_DATABASE_URL (cơ sở dữ liệu bền vững) và BLOB_READ_WRITE_TOKEN (lưu trữ tệp/video) trước khi tạo video AI. Ứng dụng không giả lập thành công khi thiếu hạ tầng lưu trữ bền vững.";
-        project.currentStepMessage = "Chờ cấu hình Turso và Vercel Blob trên Vercel";
+          "Môi trường Vercel Serverless cần cấu hình cơ sở dữ liệu bền vững (POSTGRES_URL của Supabase hoặc TURSO_DATABASE_URL) và kho lưu trữ tệp bền vững (SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY hoặc BLOB_READ_WRITE_TOKEN) trước khi tạo video AI. Ứng dụng không giả lập thành công khi thiếu hạ tầng lưu trữ bền vững.";
+        project.currentStepMessage = "Chờ cấu hình Supabase hoặc Turso/Blob trên Vercel";
         return upsertProject(project);
       }
       this.dispatchVercelQueueStep(projectId, "full-pipeline");

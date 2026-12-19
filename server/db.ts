@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { Pool as PgPool } from "pg";
 import { createClient, type Client as LibsqlClient, type InValue } from "@libsql/client";
 import { DIRS, IS_VERCEL, STORAGE_DIR, ensureStorageDirs } from "./paths";
 import { decryptSecret, encryptSecret, isEncryptedSecret } from "./crypto";
@@ -18,6 +19,7 @@ import { DEFAULT_VOICE_ID } from "../shared/catalogs";
 
 type SqlParam = string | number | bigint | Uint8Array | null;
 type SqlRow = Record<string, unknown>;
+export type DbDriverKind = "sqlite" | "turso" | "postgres";
 
 interface SqliteSyncLike {
   exec(sql: string): void;
@@ -30,7 +32,7 @@ interface SqliteSyncLike {
 }
 
 export interface DbDriverInfo {
-  driver: "sqlite" | "turso";
+  driver: DbDriverKind;
   configured: boolean;
   persistent: boolean;
   detail: string;
@@ -41,16 +43,116 @@ const BACKUPS_DIR = path.join(STORAGE_DIR, "backups");
 
 let sqliteDb: SqliteSyncLike | null = null;
 let tursoClient: LibsqlClient | null = null;
-let activeDriver: "sqlite" | "turso" = isTursoConfigured() ? "turso" : "sqlite";
+let pgPool: PgPool | null = null;
+let activeDriver: DbDriverKind = resolveConfiguredDriver();
 let initPromise: Promise<void> | null = null;
 let dbExistedBeforeOpen = false;
 let transactionDepth = 0;
+
+function getPostgresConnectionString(): string {
+  return (
+    process.env.POSTGRES_URL?.trim() ||
+    process.env.POSTGRES_PRISMA_URL?.trim() ||
+    process.env.POSTGRES_URL_NON_POOLING?.trim() ||
+    process.env.DATABASE_URL?.trim() ||
+    ""
+  );
+}
+
+function isPostgresConfigured(): boolean {
+  return Boolean(getPostgresConnectionString());
+}
 
 function isTursoConfigured(): boolean {
   return Boolean(process.env.TURSO_DATABASE_URL?.trim());
 }
 
+function resolveConfiguredDriver(): DbDriverKind {
+  if (isPostgresConfigured()) return "postgres";
+  if (isTursoConfigured()) return "turso";
+  return "sqlite";
+}
+
+/**
+ * Chuẩn hóa chuỗi kết nối Postgres (Supabase Pooler) để tránh lỗi self-signed TLS trên node-postgres.
+ */
+export function buildPgPoolConfig(rawUrl: string): {
+  connectionString: string;
+  ssl?: { rejectUnauthorized: boolean };
+  max: number;
+  idleTimeoutMillis: number;
+  connectionTimeoutMillis: number;
+} {
+  let cleanUrl = rawUrl;
+  let useSsl = false;
+  try {
+    const parsed = new URL(rawUrl);
+    const sslMode = (parsed.searchParams.get("sslmode") || "").toLowerCase();
+    if (
+      sslMode === "require" ||
+      sslMode === "verify-full" ||
+      sslMode === "verify-ca" ||
+      parsed.hostname.includes("supabase.") ||
+      parsed.hostname.includes("neon.tech")
+    ) {
+      useSsl = true;
+    }
+    // Strip libpq-only parameters so node-postgres doesn't override our ssl option
+    parsed.searchParams.delete("sslmode");
+    parsed.searchParams.delete("supa");
+    parsed.searchParams.delete("pgbouncer");
+    cleanUrl = parsed.toString();
+  } catch {
+    useSsl = /sslmode=require|supabase\./i.test(rawUrl);
+  }
+
+  return {
+    connectionString: cleanUrl,
+    ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+    max: IS_VERCEL ? 3 : 8,
+    idleTimeoutMillis: 10_000,
+    connectionTimeoutMillis: 12_000,
+  };
+}
+
+/**
+ * Chuyển placeholder `?` (kiểu SQLite) sang `$1, $2, ...` (kiểu PostgreSQL), bỏ qua dấu `?` trong chuỗi `'...'`.
+ */
+export function toPgSql(sql: string): string {
+  let out = "";
+  let index = 0;
+  let inSingleQuote = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'") {
+      out += ch;
+      if (inSingleQuote && sql[i + 1] === "'") {
+        out += "'";
+        i++;
+      } else {
+        inSingleQuote = !inSingleQuote;
+      }
+      continue;
+    }
+    if (ch === "?" && !inSingleQuote) {
+      index += 1;
+      out += `$${index}`;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 export function getDbDriverInfo(): DbDriverInfo {
+  if (isPostgresConfigured()) {
+    return {
+      driver: "postgres",
+      configured: true,
+      persistent: true,
+      detail: "PostgreSQL / Supabase (bền vững, tương thích Vercel Serverless).",
+    };
+  }
   if (isTursoConfigured()) {
     return {
       driver: "turso",
@@ -64,78 +166,85 @@ export function getDbDriverInfo(): DbDriverInfo {
     configured: !IS_VERCEL,
     persistent: !IS_VERCEL,
     detail: IS_VERCEL
-      ? "Chưa cấu hình TURSO_DATABASE_URL — đang dùng SQLite tạm trên /tmp (dữ liệu sẽ mất khi cold start)."
+      ? "Chưa cấu hình POSTGRES_URL (Supabase) hoặc TURSO_DATABASE_URL — đang dùng SQLite tạm trên /tmp."
       : "SQLite cục bộ (WAL mode).",
   };
 }
 
-const SCHEMA_SQL_STATEMENTS = [
-  `CREATE TABLE IF NOT EXISTS characters (
-    id TEXT PRIMARY KEY,
-    category TEXT NOT NULL,
-    is_favorite INTEGER NOT NULL DEFAULT 0,
-    is_custom INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    data_json TEXT NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS outfits (
-    id TEXT PRIMARY KEY,
-    category TEXT NOT NULL,
-    collection_name TEXT NOT NULL,
-    is_favorite INTEGER NOT NULL DEFAULT 0,
-    is_custom INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    data_json TEXT NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS products (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    brand_name TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    data_json TEXT NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS logos (
-    id TEXT PRIMARY KEY,
-    sha256_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    data_json TEXT NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS projects (
-    id TEXT PRIMARY KEY,
-    status TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    data_json TEXT NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS exports (
-    id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    data_json TEXT NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS kv_settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS designed_voices_cache (
-    cache_key TEXT PRIMARY KEY,
-    remote_voice_id TEXT NOT NULL,
-    created_at TEXT NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS schema_migrations (
-    version INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    applied_at TEXT NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS project_leases (
-    project_id TEXT PRIMARY KEY,
-    owner_id TEXT NOT NULL,
-    expires_at INTEGER NOT NULL,
-    updated_at TEXT NOT NULL
-  )`,
-];
+function getSchemaStatements(driver: DbDriverKind): string[] {
+  const expiresColType = driver === "postgres" ? "BIGINT" : "INTEGER";
+  return [
+    `CREATE TABLE IF NOT EXISTS characters (
+      id TEXT PRIMARY KEY,
+      category TEXT NOT NULL,
+      is_favorite INTEGER NOT NULL DEFAULT 0,
+      is_custom INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      data_json TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS outfits (
+      id TEXT PRIMARY KEY,
+      category TEXT NOT NULL,
+      collection_name TEXT NOT NULL,
+      is_favorite INTEGER NOT NULL DEFAULT 0,
+      is_custom INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      data_json TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS products (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      brand_name TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      data_json TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS logos (
+      id TEXT PRIMARY KEY,
+      sha256_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      data_json TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS projects (
+      id TEXT PRIMARY KEY,
+      status TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      data_json TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS exports (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      data_json TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS kv_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS designed_voices_cache (
+      cache_key TEXT PRIMARY KEY,
+      remote_voice_id TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS project_leases (
+      project_id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      expires_at ${expiresColType} NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+  ];
+}
 
 async function execRaw(sql: string): Promise<void> {
+  if (activeDriver === "postgres") {
+    await pgPool!.query(sql);
+    return;
+  }
   if (activeDriver === "turso") {
     await tursoClient!.executeMultiple(sql);
     return;
@@ -144,6 +253,10 @@ async function execRaw(sql: string): Promise<void> {
 }
 
 async function queryAll<T = SqlRow>(sql: string, params: SqlParam[] = []): Promise<T[]> {
+  if (activeDriver === "postgres") {
+    const result = await pgPool!.query(toPgSql(sql), params);
+    return result.rows.map((row) => ({ ...row }) as T);
+  }
   if (activeDriver === "turso") {
     const result = await tursoClient!.execute({
       sql,
@@ -155,6 +268,10 @@ async function queryAll<T = SqlRow>(sql: string, params: SqlParam[] = []): Promi
 }
 
 async function queryGet<T = SqlRow>(sql: string, params: SqlParam[] = []): Promise<T | undefined> {
+  if (activeDriver === "postgres") {
+    const result = await pgPool!.query(toPgSql(sql), params);
+    return result.rows[0] ? ({ ...result.rows[0] } as T) : undefined;
+  }
   if (activeDriver === "turso") {
     const result = await tursoClient!.execute({
       sql,
@@ -166,6 +283,10 @@ async function queryGet<T = SqlRow>(sql: string, params: SqlParam[] = []): Promi
 }
 
 async function executeRun(sql: string, params: SqlParam[] = []): Promise<{ changes: number }> {
+  if (activeDriver === "postgres") {
+    const result = await pgPool!.query(toPgSql(sql), params);
+    return { changes: Number(result.rowCount ?? 0) };
+  }
   if (activeDriver === "turso") {
     const result = await tursoClient!.execute({
       sql,
@@ -200,11 +321,12 @@ const SCHEMA_MIGRATIONS: SchemaMigration[] = [
     version: 2,
     name: "add_project_leases_table",
     up: async () => {
+      const expiresColType = activeDriver === "postgres" ? "BIGINT" : "INTEGER";
       await execRaw(`
         CREATE TABLE IF NOT EXISTS project_leases (
           project_id TEXT PRIMARY KEY,
           owner_id TEXT NOT NULL,
-          expires_at INTEGER NOT NULL,
+          expires_at ${expiresColType} NOT NULL,
           updated_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_project_leases_expires ON project_leases(expires_at);
@@ -214,7 +336,7 @@ const SCHEMA_MIGRATIONS: SchemaMigration[] = [
 ];
 
 async function runSchemaMigrations(): Promise<void> {
-  const appliedRows = await queryAll<{ version: number }>(
+  const appliedRows = await queryAll<{ version: number | string }>(
     "SELECT version FROM schema_migrations"
   );
   const appliedVersions = new Set(appliedRows.map((row) => Number(row.version)));
@@ -230,7 +352,7 @@ async function runSchemaMigrations(): Promise<void> {
     await withTransactionCore(async () => {
       await migration.up();
       await executeRun(
-        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
         [migration.version, migration.name, new Date().toISOString()]
       );
     });
@@ -243,17 +365,23 @@ export async function ensureDbReady(): Promise<void> {
   }
   initPromise = (async () => {
     ensureStorageDirs();
-    if (isTursoConfigured()) {
-      activeDriver = "turso";
+    activeDriver = resolveConfiguredDriver();
+    if (activeDriver === "postgres") {
+      pgPool = new PgPool(buildPgPoolConfig(getPostgresConnectionString()));
+      // Xác minh kết nối ngay khi khởi tạo để báo lỗi rõ ràng nếu sai URL/mật khẩu
+      await pgPool.query("SELECT 1 AS ok");
+    } else if (activeDriver === "turso") {
       tursoClient = createClient({
         url: process.env.TURSO_DATABASE_URL!.trim(),
         authToken: process.env.TURSO_AUTH_TOKEN?.trim() || undefined,
       });
     } else {
-      activeDriver = "sqlite";
       dbExistedBeforeOpen = fs.existsSync(DB_PATH) && fs.statSync(DB_PATH).size > 0;
-      const sqliteMod = await import("node:sqlite");
-      const instance = new sqliteMod.DatabaseSync(DB_PATH) as unknown as SqliteSyncLike;
+      const sqliteSpec = "node:sqlite";
+      const sqliteMod = (await import(/* @vite-ignore */ sqliteSpec)) as {
+        DatabaseSync: new (filePath: string) => SqliteSyncLike;
+      };
+      const instance = new sqliteMod.DatabaseSync(DB_PATH);
       instance.exec(`
         PRAGMA journal_mode = WAL;
         PRAGMA busy_timeout = 5000;
@@ -263,7 +391,7 @@ export async function ensureDbReady(): Promise<void> {
       sqliteDb = instance;
     }
 
-    for (const stmt of SCHEMA_SQL_STATEMENTS) {
+    for (const stmt of getSchemaStatements(activeDriver)) {
       await execRaw(stmt);
     }
 
@@ -274,14 +402,21 @@ export async function ensureDbReady(): Promise<void> {
     await initPromise;
   } catch (err) {
     initPromise = null;
+    if (pgPool) {
+      try {
+        await pgPool.end();
+      } catch {
+        // ignore close errors
+      }
+      pgPool = null;
+    }
     throw err;
   }
 }
 
 async function withTransactionCore<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeDriver === "turso") {
-    // libSQL over HTTP doesn't hold interactive SQL transactions across arbitrary async callbacks safely;
-    // execute sequentially and rely on idempotent UPSERT statements.
+  if (activeDriver === "turso" || activeDriver === "postgres") {
+    // Cloud serverless drivers rely on idempotent UPSERT statements rather than interactive pool locks.
     return fn();
   }
 
@@ -334,10 +469,10 @@ async function backupDatabaseCore(label = "backup"): Promise<string> {
   const safeLabel = sanitizeBackupLabel(label);
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
 
-  if (activeDriver === "turso") {
+  if (activeDriver === "turso" || activeDriver === "postgres") {
     const snapshotPath = path.join(BACKUPS_DIR, `${safeLabel}_${timestamp}.json`);
     const snapshot = {
-      driver: "turso",
+      driver: activeDriver,
       createdAt: new Date().toISOString(),
       characters: await listCharacters(),
       outfits: await listOutfits(),
@@ -371,10 +506,20 @@ export async function checkDatabaseIntegrity(): Promise<{
   result: string;
   dbSizeBytes: number;
   journalMode: string;
-  driver: "sqlite" | "turso";
+  driver: DbDriverKind;
 }> {
   try {
     await ensureDbReady();
+    if (activeDriver === "postgres") {
+      await queryGet("SELECT 1 AS ok");
+      return {
+        ok: true,
+        result: "ok",
+        dbSizeBytes: 0,
+        journalMode: "supabase-postgres",
+        driver: "postgres",
+      };
+    }
     if (activeDriver === "turso") {
       await queryGet("SELECT 1 AS ok");
       return {
@@ -422,6 +567,10 @@ export async function closeDatabase(): Promise<void> {
     if (tursoClient) {
       tursoClient.close();
       tursoClient = null;
+    }
+    if (pgPool) {
+      await pgPool.end();
+      pgPool = null;
     }
   } catch {
     // Ignore errors when database is already closed
@@ -514,7 +663,7 @@ export async function migratePlaintextSecretsToEncrypted(): Promise<number> {
   );
   if (!row) return 0;
 
-  const saved = JSON.parse(row.value) as Partial<ServerAccountConfig>;
+  const saved = JSON.parse(String(row.value)) as Partial<ServerAccountConfig>;
   let migratedCount = 0;
 
   for (const key of SECRET_CONFIG_KEYS) {
@@ -545,7 +694,7 @@ export async function getServerConfig(): Promise<ServerAccountConfig> {
     "SELECT value FROM kv_settings WHERE key = ?",
     ["server_account_config"]
   );
-  const saved = row ? (JSON.parse(row.value) as Partial<ServerAccountConfig>) : {};
+  const saved = row ? (JSON.parse(String(row.value)) as Partial<ServerAccountConfig>) : {};
   const validTts: TtsProviderId =
     saved.defaultTtsProvider === "gemini" || saved.defaultTtsProvider === "vieneu"
       ? saved.defaultTtsProvider
@@ -573,7 +722,7 @@ export async function saveServerConfig(
     "SELECT value FROM kv_settings WHERE key = ?",
     ["server_account_config"]
   );
-  const existing = row ? (JSON.parse(row.value) as Partial<ServerAccountConfig>) : {};
+  const existing = row ? (JSON.parse(String(row.value)) as Partial<ServerAccountConfig>) : {};
   const merged: ServerAccountConfig = {
     ...DEFAULT_CONFIG,
     ...existing,
@@ -840,7 +989,7 @@ export async function tryAcquireProjectLease(
     "SELECT owner_id FROM project_leases WHERE project_id = ?",
     [projectId]
   );
-  if (existing && existing.owner_id === ownerId) {
+  if (existing && String(existing.owner_id) === ownerId) {
     await executeRun(
       "UPDATE project_leases SET expires_at = ?, updated_at = ? WHERE project_id = ? AND owner_id = ?",
       [expiresAt, nowIso, projectId, ownerId]

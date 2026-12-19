@@ -114,22 +114,27 @@ server {
 
 ---
 
-## 6. Triển khai lên Vercel (Turso + Vercel Blob)
+## 6. Triển khai lên Vercel (Supabase hoặc Turso + Vercel Blob)
 
-Dự án đã có sẵn `vercel.json`, entrypoint serverless `api/index.ts`, driver DB kép (`node:sqlite` / `@libsql/client` Turso), và driver lưu trữ kép (`storage/` cục bộ / `@vercel/blob` private).
+Dự án đã có sẵn `vercel.json`, entrypoint đóng gói sẵn `api/index.mjs` (được tạo từ `server/vercelEntry.ts` qua `npm run build` để tránh lỗi ESM `ERR_MODULE_NOT_FOUND`), driver DB kép/ba (`postgres` / `turso` / `sqlite`) và driver lưu trữ (`supabase-storage` / `vercel-blob` / `local`).
 
-### Biến môi trường bắt buộc trên Vercel Project Settings
+### Biến môi trường trên Vercel Project Settings
 
-| Biến | Bắt buộc | Ghi chú |
-|---|---|---|
-| `TURSO_DATABASE_URL` | Có | URL cơ sở dữ liệu Turso / libSQL (bền vững thay cho SQLite cục bộ). |
-| `TURSO_AUTH_TOKEN` | Có | Token kết nối Turso. |
-| `BLOB_READ_WRITE_TOKEN` | Có | Token của Vercel Blob store (chế độ **Private**). |
-| `APP_ENCRYPTION_KEY` | Có | Chuỗi ngẫu nhiên >= 32 ký tự để mã hóa AES-256-GCM khóa API (trùng khóa cục bộ nếu di trú DB). |
-| `ADMIN_PASSWORD` | Có | Mật khẩu quản trị đơn (Single Admin) để bảo vệ `/api/*` công khai. |
-| `CRON_SECRET` | Khuyến nghị | Chuỗi ngẫu nhiên >= 16 ký tự để bảo vệ `POST /api/internal/queue/step`. |
+**Phương án A — Supabase (tự động điền khi gắn Supabase Integration trên Vercel):**
+- `POSTGRES_URL` (hoặc `POSTGRES_PRISMA_URL` / `POSTGRES_URL_NON_POOLING` / `DATABASE_URL`)
+- `SUPABASE_URL` và `SUPABASE_SERVICE_ROLE_KEY` (hoặc `SUPABASE_SECRET_KEY`)
+- `SUPABASE_STORAGE_BUCKET` (tùy chọn, mặc định `adv-storage`, chế độ Private)
 
-### Di trú dữ liệu từ máy cục bộ lên Vercel (không xóa dữ liệu gốc)
+**Phương án B — Turso + Vercel Blob:**
+- `TURSO_DATABASE_URL` và `TURSO_AUTH_TOKEN`
+- `BLOB_READ_WRITE_TOKEN` (Blob store chế độ Private)
+
+**Biến bảo mật bắt buộc dùng chung:**
+- `APP_ENCRYPTION_KEY`: chuỗi ngẫu nhiên >= 32 ký tự để mã hóa AES-256-GCM khóa API.
+- `ADMIN_PASSWORD`: mật khẩu quản trị đơn (Single Admin) để bảo vệ `/api/*` công khai.
+- `CRON_SECRET`: khuyến nghị >= 16 ký tự để bảo vệ `POST /api/internal/queue/step`.
+
+### Di trú dữ liệu từ máy cục bộ lên Turso + Blob (không xóa dữ liệu gốc)
 
 ```bash
 # Chạy thử (dry-run)
@@ -141,6 +146,7 @@ TURSO_DATABASE_URL=... TURSO_AUTH_TOKEN=... BLOB_READ_WRITE_TOKEN=... npm run mi
 
 ### Kiểm tra sau khi deploy
 
-Mở `https://<ten-mien-vercel>/api/health` — khi đủ biến môi trường, phản hồi sẽ có `"runtime": "vercel-serverless"`, `"vercelReady": true`, `"db": { "driver": "turso", "persistent": true }`, `"storage": { "driver": "vercel-blob", "persistent": true }`.
+Mở `https://<ten-mien-vercel>/api/health` — khi cấu hình đúng với Supabase: `"runtime": "vercel-serverless"`, `"vercelReady": true`, `"db": { "driver": "postgres", "persistent": true }`, `"storage": { "driver": "supabase-storage", "persistent": true }`.
 
+> **Lưu ý bảo mật:** Không bao giờ dán hoặc commit `POSTGRES_PASSWORD`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_SECRET_KEY` hay `SUPABASE_JWT_SECRET` vào mã nguồn/chat. Nếu từng lộ, hãy xoay (rotate) ngay trong bảng điều khiển Supabase.
 > **Lưu ý giới hạn Vercel:** Mỗi lần gọi hàm chạy tối đa `300s` (Fluid Compute Hobby/Pro). Ghép video dài 60 giây hoặc tác vụ chờ AI kéo dài nhiều phút vẫn phù hợp nhất với máy chủ Docker/VPS (Mục 2–3).

@@ -1,10 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { del, get as blobGet, put as blobPut } from "@vercel/blob";
 import { IS_VERCEL, STORAGE_DIR } from "./paths";
 
+export type StorageDriverKind = "local" | "vercel-blob" | "supabase-storage";
+
 export interface StorageDriverInfo {
-  driver: "local" | "vercel-blob";
+  driver: StorageDriverKind;
   configured: boolean;
   persistent: boolean;
   rootDir: string;
@@ -15,7 +18,7 @@ export interface StorageObjectResult {
   buffer: Buffer;
   contentType: string;
   size: number;
-  source: "local" | "vercel-blob";
+  source: StorageDriverKind;
 }
 
 const MIME_MAP: Record<string, string> = {
@@ -35,18 +38,90 @@ const MIME_MAP: Record<string, string> = {
   ".txt": "text/plain; charset=utf-8",
 };
 
+let supabaseClient: SupabaseClient | null = null;
+let supabaseClientKey = "";
+let supabaseBucketEnsured = false;
+
 export function guessContentType(filePathOrKey: string): string {
   const ext = path.extname(filePathOrKey.split("?")[0] || "").toLowerCase();
   return MIME_MAP[ext] || "application/octet-stream";
+}
+
+function getSupabaseStorageConfig(): { url: string; key: string; bucket: string } | null {
+  const url = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || "").trim();
+  const key = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY ||
+    ""
+  ).trim();
+  if (!url || !key) return null;
+  const bucket = (process.env.SUPABASE_STORAGE_BUCKET || "adv-storage").trim() || "adv-storage";
+  return { url, key, bucket };
+}
+
+function getSupabaseClient(): { client: SupabaseClient; bucket: string } | null {
+  const cfg = getSupabaseStorageConfig();
+  if (!cfg) return null;
+  const cacheKey = `${cfg.url}|${cfg.key.slice(0, 12)}|${cfg.bucket}`;
+  if (!supabaseClient || supabaseClientKey !== cacheKey) {
+    supabaseClient = createClient(cfg.url, cfg.key, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    supabaseClientKey = cacheKey;
+    supabaseBucketEnsured = false;
+  }
+  return { client: supabaseClient, bucket: cfg.bucket };
+}
+
+async function ensureSupabaseBucket(client: SupabaseClient, bucket: string): Promise<void> {
+  if (supabaseBucketEnsured) return;
+  try {
+    const { data } = await client.storage.getBucket(bucket);
+    if (!data) {
+      const { error } = await client.storage.createBucket(bucket, {
+        public: false,
+        fileSizeLimit: 100 * 1024 * 1024,
+      });
+      if (error && !/already exists|duplicate/i.test(error.message)) {
+        throw error;
+      }
+    }
+    supabaseBucketEnsured = true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/already exists|duplicate/i.test(msg)) {
+      supabaseBucketEnsured = true;
+      return;
+    }
+    // Non-fatal if bucket already exists or role lacks list/createBucket permission
+    console.warn("[Supabase Storage] Không thể kiểm tra/tạo bucket tự động:", msg);
+  }
+}
+
+export function isSupabaseStorageEnabled(): boolean {
+  return Boolean(getSupabaseStorageConfig());
 }
 
 export function isBlobStorageEnabled(): boolean {
   return Boolean(process.env.BLOB_READ_WRITE_TOKEN?.trim());
 }
 
+export function isRemoteStorageEnabled(): boolean {
+  return isSupabaseStorageEnabled() || isBlobStorageEnabled();
+}
+
 export function getStorageDriverInfo(): StorageDriverInfo {
-  const blobEnabled = isBlobStorageEnabled();
-  if (blobEnabled) {
+  if (isSupabaseStorageEnabled()) {
+    const bucket = (process.env.SUPABASE_STORAGE_BUCKET || "adv-storage").trim() || "adv-storage";
+    return {
+      driver: "supabase-storage",
+      configured: true,
+      persistent: true,
+      rootDir: STORAGE_DIR,
+      detail: `Supabase Storage (bucket private "${bucket}") kết hợp bộ đệm cục bộ tạm thời`,
+    };
+  }
+  if (isBlobStorageEnabled()) {
     return {
       driver: "vercel-blob",
       configured: true,
@@ -61,16 +136,14 @@ export function getStorageDriverInfo(): StorageDriverInfo {
     persistent: !IS_VERCEL,
     rootDir: STORAGE_DIR,
     detail: IS_VERCEL
-      ? "Chưa cấu hình BLOB_READ_WRITE_TOKEN — đang dùng /tmp (dữ liệu sẽ mất khi cold start)."
+      ? "Chưa cấu hình SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY hoặc BLOB_READ_WRITE_TOKEN — đang dùng /tmp."
       : "Ổ đĩa cục bộ (storage/).",
   };
 }
 
 export function normalizeStorageKey(raw: string): string {
   const cleaned = raw.trim().replace(/\\/g, "/");
-  const withoutPrefix = cleaned
-    .replace(/^\/+/, "")
-    .replace(/^storage\//, "");
+  const withoutPrefix = cleaned.replace(/^\/+/, "").replace(/^storage\//, "");
   const parts = withoutPrefix.split("/").filter((seg) => seg && seg !== "." && seg !== "..");
   return parts.join("/");
 }
@@ -93,6 +166,30 @@ export function toLocalPathFromStorageKey(storageKey: string): string {
   return resolved;
 }
 
+async function uploadRemote(safeKey: string, buffer: Buffer, contentType: string): Promise<void> {
+  const supa = getSupabaseClient();
+  if (supa) {
+    await ensureSupabaseBucket(supa.client, supa.bucket);
+    const { error } = await supa.client.storage.from(supa.bucket).upload(safeKey, buffer, {
+      contentType,
+      upsert: true,
+    });
+    if (error) {
+      throw new Error(`Lỗi tải tệp lên Supabase Storage: ${error.message}`);
+    }
+    return;
+  }
+
+  if (isBlobStorageEnabled()) {
+    await blobPut(safeKey, buffer, {
+      access: "private",
+      addRandomSuffix: false,
+      allowOverwrite: true,
+      contentType,
+    });
+  }
+}
+
 export async function putStorageBuffer(
   storageKey: string,
   buffer: Buffer,
@@ -103,13 +200,8 @@ export async function putStorageBuffer(
   fs.mkdirSync(path.dirname(localPath), { recursive: true });
   fs.writeFileSync(localPath, buffer);
 
-  if (isBlobStorageEnabled()) {
-    await blobPut(safeKey, buffer, {
-      access: "private",
-      addRandomSuffix: false,
-      allowOverwrite: true,
-      contentType: contentType || guessContentType(safeKey),
-    });
+  if (isRemoteStorageEnabled()) {
+    await uploadRemote(safeKey, buffer, contentType || guessContentType(safeKey));
   }
 
   return {
@@ -124,16 +216,11 @@ export async function persistLocalFileToStorage(
   contentType?: string
 ): Promise<string> {
   const safeKey = toStorageKeyFromPath(absPath);
-  if (!isBlobStorageEnabled()) {
+  if (!isRemoteStorageEnabled()) {
     return safeKey;
   }
   const buffer = fs.readFileSync(absPath);
-  await blobPut(safeKey, buffer, {
-    access: "private",
-    addRandomSuffix: false,
-    allowOverwrite: true,
-    contentType: contentType || guessContentType(safeKey),
-  });
+  await uploadRemote(safeKey, buffer, contentType || guessContentType(safeKey));
   return safeKey;
 }
 
@@ -160,6 +247,32 @@ export async function readStorageObject(storageKey: string): Promise<StorageObje
       contentType: guessContentType(safeKey),
       size: buffer.length,
       source: "local",
+    };
+  }
+
+  const supa = getSupabaseClient();
+  if (supa) {
+    const { data, error } = await supa.client.storage.from(supa.bucket).download(safeKey);
+    if (error) {
+      if (/not found|404|does not exist/i.test(error.message)) {
+        return null;
+      }
+      throw new Error(`Lỗi đọc tệp từ Supabase Storage: ${error.message}`);
+    }
+    if (!data) return null;
+    const buffer = Buffer.from(await data.arrayBuffer());
+    const contentType = data.type || guessContentType(safeKey);
+    try {
+      fs.mkdirSync(path.dirname(localPath), { recursive: true });
+      fs.writeFileSync(localPath, buffer);
+    } catch {
+      // Cache write failure in /tmp is non-fatal
+    }
+    return {
+      buffer,
+      contentType,
+      size: buffer.length,
+      source: "supabase-storage",
     };
   }
 
@@ -244,7 +357,19 @@ export async function deleteStorageObject(storageKeyOrAbsPath: string): Promise<
     }
   }
 
-  if (safeKey && isBlobStorageEnabled()) {
+  if (!safeKey) return;
+
+  const supa = getSupabaseClient();
+  if (supa) {
+    try {
+      await supa.client.storage.from(supa.bucket).remove([safeKey]);
+    } catch {
+      // Ignore missing object errors
+    }
+    return;
+  }
+
+  if (isBlobStorageEnabled()) {
     try {
       await del(safeKey);
     } catch {
