@@ -310,6 +310,87 @@ async function runVercelReadinessTests() {
   assert.ok(pgFailRun.stdout.includes("PG_ERROR_JSON_OK"));
   console.log("   -> Lỗi kết nối DB trả JSON 500 có cấu trúc: PASS");
 
+  // 7. Kiểm tra phiên đăng nhập HMAC-SHA256 giữ nguyên giữa 2 lambda Vercel khác nhau (không bị đăng xuất ngẫu nhiên)
+  console.log("7. Kiểm tra phiên đăng nhập HMAC không trạng thái giữa 2 tiến trình api/index.mjs...");
+  const tmpS1 = path.join(os.tmpdir(), `adv-sess-1-${Date.now()}`);
+  const tmpS2 = path.join(os.tmpdir(), `adv-sess-2-${Date.now()}`);
+  const loginScript = `
+    import http from "node:http";
+    import assert from "node:assert/strict";
+    import handler from "./api/index.mjs";
+    const server = http.createServer((req, res) => handler(req, res));
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const base = "http://127.0.0.1:" + server.address().port;
+    try {
+      const res = await fetch(base + "/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-Proto": "https" },
+        body: JSON.stringify({ password: process.env.ADMIN_PASSWORD }),
+      });
+      assert.equal(res.status, 200);
+      const setCookie = res.headers.get("set-cookie") || "";
+      assert.ok(setCookie.includes("Secure"), "Cookie trên HTTPS proxy phải có cờ Secure");
+      console.log("COOKIE=" + setCookie.split(";")[0]);
+    } finally { server.close(); process.exit(0); }
+  `;
+  const envBase = {
+    ...process.env,
+    VERCEL: "1",
+    NODE_ENV: "production",
+    ADMIN_PASSWORD: "UnitTestVercelPassword!2026",
+    APP_ENCRYPTION_KEY: "UnitTestEncryptionKeyAtLeast32CharsLong!",
+  };
+  const r1 = spawnSync(process.execPath, ["--input-type=module", "-e", loginScript], {
+    cwd: ROOT_DIR,
+    encoding: "utf8",
+    env: { ...envBase, STORAGE_DIR: tmpS1 },
+    timeout: 20_000,
+  });
+  assert.equal(r1.status, 0, `Login lambda 1 thất bại:\n${r1.stderr}\n${r1.stdout}`);
+  const cookieLine = r1.stdout.match(/COOKIE=([^\r\n]+)/)?.[1]?.trim() || "";
+  assert.ok(cookieLine.length > 40, `Cookie không hợp lệ: ${cookieLine}`);
+
+  const verifyScript = `
+    import http from "node:http";
+    import assert from "node:assert/strict";
+    import handler from "./api/index.mjs";
+    const server = http.createServer((req, res) => handler(req, res));
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const base = "http://127.0.0.1:" + server.address().port;
+    let code = 0;
+    try {
+      const okRes = await fetch(base + "/api/auth/status", { headers: { Cookie: process.env.TEST_COOKIE } });
+      const okJson = await okRes.json();
+      assert.equal(okJson.authenticated, true, "Lambda thứ 2 phải chấp nhận phiên HMAC hợp lệ");
+
+      const badRes = await fetch(base + "/api/auth/status", { headers: { Cookie: process.env.TEST_COOKIE + "x" } });
+      const badJson = await badRes.json();
+      assert.equal(badJson.authenticated, false, "Cookie bị chỉnh sửa phải bị từ chối");
+      console.log("CROSS_LAMBDA_SESSION_OK");
+    } catch (err) {
+      console.error(err);
+      code = 1;
+    } finally { server.close(); process.exit(code); }
+  `;
+  const r2 = spawnSync(process.execPath, ["--input-type=module", "-e", verifyScript], {
+    cwd: ROOT_DIR,
+    encoding: "utf8",
+    env: { ...envBase, STORAGE_DIR: tmpS2, TEST_COOKIE: cookieLine },
+    timeout: 20_000,
+  });
+  const r3 = spawnSync(process.execPath, ["--input-type=module", "-e", verifyScript], {
+    cwd: ROOT_DIR,
+    encoding: "utf8",
+    env: { ...envBase, STORAGE_DIR: tmpS2, ADMIN_PASSWORD: "RotatedPassword!2026", TEST_COOKIE: cookieLine },
+    timeout: 20_000,
+  });
+  try { fs.rmSync(tmpS1, { recursive: true, force: true }); } catch {}
+  try { fs.rmSync(tmpS2, { recursive: true, force: true }); } catch {}
+  assert.equal(r2.status, 0, `Verify lambda 2 thất bại:\n${r2.stderr}\n${r2.stdout}`);
+  assert.ok(r2.stdout.includes("CROSS_LAMBDA_SESSION_OK"));
+  assert.notEqual(r3.status, 0, "Đổi ADMIN_PASSWORD phải vô hiệu hóa cookie cũ");
+  console.log("   -> Phiên HMAC đa lambda, chống sửa cookie & tự hủy khi đổi mật khẩu: PASS");
+
   console.log("\nTẤT CẢ KIỂM THỬ SẴN SÀNG VERCEL ĐÃ ĐẠT (PASS)!");
 }
 

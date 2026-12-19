@@ -462,16 +462,92 @@ interface AdminSession {
 }
 
 const sessions = new Map<string, AdminSession>();
+const revokedSessionHashes = new Map<string, number>();
 const loginFailures = new Map<string, number[]>();
 
 let adminPasswordHash: string | null = null;
 let initializedEnvPassword: string | null = null;
+const processSessionFallbackKey = crypto.randomBytes(32).toString("hex");
+
+function getSessionSigningKey(): Buffer {
+  const envPw = process.env.ADMIN_PASSWORD ?? "";
+  const envEnc = process.env.APP_ENCRYPTION_KEY ?? "";
+  const material = envPw || envEnc ? `adv-session:v1:${envPw}:${envEnc}` : processSessionFallbackKey;
+  return crypto.createHash("sha256").update(material, "utf8").digest();
+}
+
+function createSignedSessionToken(now: number, expiresAt: number): string {
+  const payloadObj = {
+    iat: now,
+    exp: expiresAt,
+    jti: crypto.randomBytes(12).toString("base64url"),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), "utf8").toString("base64url");
+  const sigB64 = crypto
+    .createHmac("sha256", getSessionSigningKey())
+    .update(payloadB64, "utf8")
+    .digest("base64url");
+  return `sv1.${payloadB64}.${sigB64}`;
+}
+
+function verifySignedSessionToken(token: string): AdminSession | null {
+  if (!token.startsWith("sv1.")) return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const [, payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto
+    .createHmac("sha256", getSessionSigningKey())
+    .update(payloadB64, "utf8")
+    .digest("base64url");
+  const sigBuf = Buffer.from(sigB64, "utf8");
+  const expectedBuf = Buffer.from(expectedSig, "utf8");
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+
+  let parsed: { iat?: number; exp?: number } | null = null;
+  try {
+    parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as {
+      iat?: number;
+      exp?: number;
+    };
+  } catch {
+    return null;
+  }
+
+  const now = Date.now();
+  const iat = Number(parsed?.iat);
+  const exp = Number(parsed?.exp);
+  if (!Number.isFinite(iat) || !Number.isFinite(exp) || exp <= now) {
+    return null;
+  }
+
+  const tokenHash = sha256Hex(token);
+  const revokedAt = revokedSessionHashes.get(tokenHash);
+  if (revokedAt && revokedAt > now) {
+    return null;
+  }
+
+  return {
+    createdAt: iat,
+    expiresAt: exp,
+    lastSeenAt: now,
+    userAgent: "",
+  };
+}
 
 const sessionCleanupTimer = setInterval(() => {
   const now = Date.now();
   for (const [tokenHash, session] of sessions.entries()) {
     if (session.expiresAt <= now) {
       sessions.delete(tokenHash);
+    }
+  }
+  for (const [tokenHash, expiresAt] of revokedSessionHashes.entries()) {
+    if (expiresAt <= now) {
+      revokedSessionHashes.delete(tokenHash);
     }
   }
   const failCutoff = now - LOGIN_ATTEMPT_WINDOW_MS;
@@ -609,15 +685,24 @@ function getSessionTokenFromCookie(req: Request): string | null {
 function getValidSession(token: string | null): AdminSession | null {
   if (!token) return null;
   const tokenHash = sha256Hex(token);
-  const session = sessions.get(tokenHash);
-  if (!session) return null;
+  const revokedUntil = revokedSessionHashes.get(tokenHash);
   const now = Date.now();
-  if (session.expiresAt <= now) {
-    sessions.delete(tokenHash);
+  if (revokedUntil && revokedUntil > now) {
     return null;
   }
-  session.lastSeenAt = now;
-  return session;
+
+  const session = sessions.get(tokenHash);
+  if (session) {
+    if (session.expiresAt <= now) {
+      sessions.delete(tokenHash);
+      return null;
+    }
+    session.lastSeenAt = now;
+    return session;
+  }
+
+  // Hỗ trợ phiên không trạng thái HMAC-SHA256 để không bị đăng xuất ngẫu nhiên giữa các lambda Vercel
+  return verifySignedSessionToken(token);
 }
 
 function hasValidAdminApiToken(req: Request): boolean {
@@ -660,7 +745,8 @@ function buildSessionCookieHeader(req: Request, token: string, maxAgeSec: number
     "Path=/",
     `Max-Age=${maxAgeSec}`,
   ];
-  if (isProductionEnv() && req.secure) {
+  const forwardedProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  if (isProductionEnv() && (req.secure || forwardedProto === "https")) {
     parts.push("Secure");
   }
   return parts.join("; ");
@@ -770,11 +856,12 @@ export const loginHandler: RequestHandler = (req: Request, res: Response) => {
   loginFailures.delete(clientIp);
   pruneAndCapSessions();
 
-  const token = crypto.randomBytes(32).toString("base64url");
   const now = Date.now();
+  const expiresAt = now + SESSION_TTL_MS;
+  const token = createSignedSessionToken(now, expiresAt);
   sessions.set(sha256Hex(token), {
     createdAt: now,
-    expiresAt: now + SESSION_TTL_MS,
+    expiresAt,
     lastSeenAt: now,
     userAgent: String(req.headers["user-agent"] ?? "").slice(0, 200),
   });
@@ -793,7 +880,9 @@ export const loginHandler: RequestHandler = (req: Request, res: Response) => {
 export const logoutHandler: RequestHandler = (req: Request, res: Response) => {
   const token = getSessionTokenFromCookie(req);
   if (token) {
-    sessions.delete(sha256Hex(token));
+    const hash = sha256Hex(token);
+    sessions.delete(hash);
+    revokedSessionHashes.set(hash, Date.now() + SESSION_TTL_MS);
   }
   res.setHeader("Set-Cookie", buildSessionCookieHeader(req, "", 0));
   res.json({

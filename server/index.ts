@@ -287,7 +287,7 @@ export async function createAppServer() {
 
   const app = express();
   app.disable("x-powered-by");
-  if (process.env.TRUST_PROXY === "1" || process.env.TRUST_PROXY === "true") {
+  if (IS_VERCEL || process.env.TRUST_PROXY === "1" || process.env.TRUST_PROXY === "true") {
     app.set("trust proxy", 1);
   }
 
