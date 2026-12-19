@@ -206,7 +206,7 @@ export async function recognizeProductFromImageBuffer(
   mimeType = "image/png",
   nameHint = ""
 ): Promise<ProductRecognitionResult> {
-  const cfg = getServerConfig();
+  const cfg = await getServerConfig();
   if (!cfg.geminiApiKey || !imageBuffer || imageBuffer.length === 0) {
     return heuristicRecognizeProduct(nameHint);
   }
@@ -575,7 +575,7 @@ export async function enrichProductWithAutoRecognition(
     }
   }
 
-  upsertProduct(product);
+  await upsertProduct(product);
   return product;
 }
 
@@ -604,7 +604,7 @@ export async function ensureProductRecognizedForVideo(
     if (exactFlatLayPath && fs.existsSync(exactFlatLayPath)) {
       product.garmentOnlyImagePath = exactFlatLayPath;
       product.garmentOnlyImageUrl = toStoragePublicUrl(exactFlatLayPath);
-      upsertProduct(product);
+      await upsertProduct(product);
     }
   }
 

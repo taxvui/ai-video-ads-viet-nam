@@ -163,7 +163,7 @@ async function runProductionIntegrationTests() {
     // 2. KIỂM TOÁN BẢO MẬT CHUYÊN SÂU (DB Auto-Cipher, Auth Bypass, CSRF, Fail-Closed)
     // ------------------------------------------------------------------
     console.log("2. Kiểm tra tự động giải mã khóa API trực tiếp từ server/db.ts (không cần gọi createAppServer trước)...");
-    const standaloneCfg = getServerConfig();
+    const standaloneCfg = await getServerConfig();
     const hasLiveKeys = Boolean(
       standaloneCfg.geminiApiKey && standaloneCfg.vieneuApiKey && standaloneCfg.klingApiKey
     );
@@ -339,7 +339,7 @@ async function runProductionIntegrationTests() {
       characterExpression: "tu-tin-rang-ro",
       performanceStyle: "gioi-thieu-tu-nhien",
       outfitId: "",
-      productId: listProducts()[0]?.id || "",
+      productId: (await listProducts())[0]?.id || "",
       templateId: "tpl-do-uong-tra-trai-cay",
       scriptStyle: "ban-hang-truc-tiep",
       userBrief: "Test recovery",
@@ -446,10 +446,10 @@ async function runProductionIntegrationTests() {
       createdAt: nowIso,
       updatedAt: nowIso,
     };
-    upsertProject(recProject);
-    const recoveredCount = jobQueueManager.recoverStalledProjectsOnStartup();
+    await upsertProject(recProject);
+    const recoveredCount = await jobQueueManager.recoverStalledProjectsOnStartup();
     assert.ok(recoveredCount >= 1, "Phải phục hồi ít nhất 1 dự án treo");
-    const afterRec = getProjectById(recProjectId)!;
+    const afterRec = (await getProjectById(recProjectId))!;
     assert.equal(afterRec.status, "loi", "Dự án treo phải chuyển về loi để sẵn sàng retry");
     assert.equal(
       afterRec.scenes[0].status,
@@ -497,7 +497,7 @@ async function runProductionIntegrationTests() {
       console.log("   -> SKIPPED live API (không có khóa thật) — KHÔNG tính là PASS");
     }
 
-    const realProjects = listProjects().filter((p) => p.id !== recProjectId);
+    const realProjects = (await listProjects()).filter((p) => p.id !== recProjectId);
     let checkedScenes = 0;
     for (const rp of realProjects) {
       for (const sc of rp.scenes) {
@@ -689,14 +689,14 @@ async function runProductionIntegrationTests() {
   } finally {
     for (const pid of cleanupProjectIds) {
       try {
-        deleteProject(pid);
+        await deleteProject(pid);
       } catch {
         // ignore
       }
     }
     for (const lid of cleanupLogoIds) {
       try {
-        deleteLogo(lid);
+        await deleteLogo(lid);
       } catch {
         // ignore
       }

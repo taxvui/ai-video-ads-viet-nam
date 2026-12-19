@@ -219,7 +219,7 @@ export async function initializeSeedData(): Promise<void> {
   }
 
   // 2. Khởi tạo Thư viện Nhân vật AI Việt Nam (đủ 8 nhóm)
-  if (listCharacters().length === 0) {
+  if ((await listCharacters()).length === 0) {
     const seedChars: Array<{
       id: string;
       name: string;
@@ -428,7 +428,7 @@ export async function initializeSeedData(): Promise<void> {
         hairStyle: c.hairStyle,
       });
 
-      upsertCharacter({
+      await upsertCharacter({
         id: c.id,
         name: c.name,
         category: c.category,
@@ -448,7 +448,7 @@ export async function initializeSeedData(): Promise<void> {
   }
 
   // 3. Khởi tạo Thư viện Trang phục (đủ 10 nhóm)
-  if (listOutfits().length === 0) {
+  if ((await listOutfits()).length === 0) {
     const seedOutfits: Array<{
       id: string;
       name: string;
@@ -597,7 +597,7 @@ export async function initializeSeedData(): Promise<void> {
         bgHex: o.bgHex,
       });
 
-      upsertOutfit({
+      await upsertOutfit({
         id: o.id,
         name: o.name,
         category: o.category,
@@ -615,7 +615,7 @@ export async function initializeSeedData(): Promise<void> {
   }
 
   // 4. Khởi tạo Logo mẫu nguyên bản nền trong suốt (PNG/SVG) vào Kho Bảo Toàn Logo Gốc
-  if (listLogos().length === 0) {
+  if ((await listLogos()).length === 0) {
     const svgPhucAn = `<svg xmlns="http://www.w3.org/2000/svg" width="420" height="140" viewBox="0 0 420 140">
       <rect x="6" y="10" width="408" height="120" rx="28" fill="#064e3b" fill-opacity="0.92" stroke="#fbbf24" stroke-width="5"/>
       <circle cx="68" cy="70" r="36" fill="#f59e0b"/>
@@ -656,7 +656,7 @@ export async function initializeSeedData(): Promise<void> {
   }
 
   // 5. Khởi tạo Sản phẩm mẫu Việt Nam để sẵn sàng trải nghiệm hoặc thay bằng ảnh tải lên
-  if (listProducts().length === 0) {
+  if ((await listProducts()).length === 0) {
     const prod1Img = path.join(DIRS.seedsProducts, "prod-tra-dao-phuc-an.png");
     await renderSampleProductPng(prod1Img, {
       title: "Trà Đào Cam Sả Tươi Phúc An",
@@ -770,7 +770,7 @@ export async function initializeSeedData(): Promise<void> {
     ];
 
     for (const p of sampleProducts) {
-      upsertProduct(p);
+      await upsertProduct(p);
     }
   }
 }

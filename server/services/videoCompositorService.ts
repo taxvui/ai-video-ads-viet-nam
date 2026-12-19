@@ -1272,7 +1272,7 @@ export async function compositeOriginalLogoAndVerifyExport(params: {
     };
   }
 
-  const logo = getLogoById(params.logoOverlay.logoId);
+  const logo = await getLogoById(params.logoOverlay.logoId);
   if (!logo) {
     throw new Error("Logo đã chọn không tồn tại trong Kho Bảo Toàn Logo. Vui lòng chọn lại logo gốc.");
   }

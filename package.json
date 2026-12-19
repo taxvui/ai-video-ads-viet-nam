@@ -4,6 +4,9 @@
   "private": true,
   "description": "AI VIDEO ADS VIỆT NAM - Nền tảng sáng tạo video quảng cáo chuyên nghiệp bằng AI dành cho thị trường Việt Nam",
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "dev": "tsx server/index.ts",
     "build": "vite build",
@@ -11,14 +14,18 @@
     "start": "node server/scripts/startProd.mjs",
     "seed": "tsx server/seedAssets.ts",
     "backup:db": "tsx server/scripts/backupDb.ts",
+    "migrate:vercel": "tsx server/scripts/migrateToVercel.ts",
     "test:integrity": "tsx server/tests/verifySystem.ts",
     "test:security": "tsx server/tests/securityAndApi.test.ts",
     "test:integration": "tsx server/tests/productionIntegration.test.ts",
     "test:logo-queue": "tsx server/tests/logoAndQueue.test.ts",
-    "test:all": "npm run typecheck && npm run build && npm run test:integrity && npm run test:security && npm run test:logo-queue && npm run test:integration"
+    "test:vercel": "tsx server/tests/vercelReadiness.test.ts",
+    "test:all": "npm run typecheck && npm run build && npm run test:integrity && npm run test:security && npm run test:logo-queue && npm run test:vercel && npm run test:integration"
   },
   "dependencies": {
     "@google/genai": "^3.8.0",
+    "@libsql/client": "^0.18.0",
+    "@vercel/blob": "^3.0.0",
     "express": "^5.1.0",
     "ffmpeg-static": "^5.2.0",
     "ffprobe-static": "^3.1.0",
@@ -26,10 +33,10 @@
     "multer": "^2.0.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
-    "sharp": "^0.34.1",
+    "sharp": "^0.35.6",
     "tsx": "^4.19.4",
     "uuid": "^11.1.0",
-    "zod": "^3.25.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.7",

@@ -132,7 +132,7 @@ async function runLogoTests(cleanup: string[], logoIds: string[]) {
     scalePercent: 30,
     marginPercent: 4,
   };
-  const pl = computeLockedLogoPlacement(getLogoById(logoId)!, cfg, VIDEO_W, VIDEO_H);
+  const pl = computeLockedLogoPlacement((await getLogoById(logoId))!, cfg, VIDEO_W, VIDEO_H);
   const verify = (finalPath: string) =>
     verifyLogoIntegrityAfterRender({
       logoId,
@@ -357,20 +357,26 @@ async function runQueueTests(projectIds: string[]) {
 
     const dupId = "prj-lq-dup-timeout";
     projectIds.push(dupId);
-    upsertProject(buildTestProject(dupId, "loi"));
-    jobQueueManager.enqueueFullProject(dupId);
-    assert.throws(
+    await upsertProject(buildTestProject(dupId, "loi"));
+    await jobQueueManager.enqueueFullProject(dupId);
+    await assert.rejects(
       () => jobQueueManager.enqueueFullProject(dupId),
       /đang nằm trong hàng đợi hoặc đang xử lý/,
       "Không được tạo tác vụ trùng cho cùng dự án"
     );
-    assert.throws(() => jobQueueManager.enqueueSingleScene(dupId, `${dupId}-sc1`), /đang xử lý một tác vụ khác/);
-    assert.throws(() => jobQueueManager.enqueueRecompose(dupId), /đang xử lý một tác vụ khác/);
+    await assert.rejects(
+      () => jobQueueManager.enqueueSingleScene(dupId, `${dupId}-sc1`),
+      /đang xử lý một tác vụ khác/
+    );
+    await assert.rejects(
+      () => jobQueueManager.enqueueRecompose(dupId),
+      /đang xử lý một tác vụ khác/
+    );
     console.log("   -> Chống chạy trùng (full / single-scene / recompose): PASS");
 
     const freed = await waitFor(() => !jobQueueManager.isProjectQueuedOrActive(dupId), 6000);
     assert.ok(freed, "Sau timeout, dự án phải được giải phóng khỏi hàng đợi");
-    const afterTimeout = getProjectById(dupId)!;
+    const afterTimeout = (await getProjectById(dupId))!;
     assert.equal(afterTimeout.status, "loi");
     assert.match(afterTimeout.errorMessage, /vượt quá thời gian tối đa/);
     assert.equal(afterTimeout.scenes[0].status, "hoan-thanh", "Cảnh đã hoàn thành phải giữ nguyên sau timeout");
@@ -397,28 +403,28 @@ async function runQueueTests(projectIds: string[]) {
     });
     const resId = "prj-lq-resume";
     projectIds.push(resId);
-    upsertProject(buildTestProject(resId, "dang-tao-canh-video"));
-    jobQueueManager.recoverStalledProjectsOnStartup();
-    const recovered = getProjectById(resId)!;
+    await upsertProject(buildTestProject(resId, "dang-tao-canh-video"));
+    await jobQueueManager.recoverStalledProjectsOnStartup();
+    const recovered = (await getProjectById(resId))!;
     assert.equal(recovered.status, "loi");
     assert.ok(recovered.interruptedAt, "Phải ghi nhận thời điểm gián đoạn");
     assert.equal(recovered.scenes[0].status, "hoan-thanh", "Cảnh đã xong giữ nguyên");
     assert.equal(recovered.scenes[1].status, "cho-xu-ly", "Cảnh đang tạo dở trở về chờ xử lý");
 
-    const r1 = jobQueueManager.autoResumeRecoveredProjects(policy);
+    const r1 = await jobQueueManager.autoResumeRecoveredProjects(policy);
     assert.ok(r1.resumed.includes(resId), "Dự án vừa gián đoạn phải được tự chạy tiếp");
     await waitFor(() => !jobQueueManager.isProjectQueuedOrActive(resId), 3000);
     assert.equal(resumedRuns, 1);
-    const afterResume = getProjectById(resId)!;
+    const afterResume = (await getProjectById(resId))!;
     assert.equal(afterResume.autoResumeCount, 1);
     assert.equal(afterResume.scenes[0].status, "hoan-thanh", "Tự chạy tiếp không được reset cảnh đã hoàn thành");
 
     // Gián đoạn lần 2 -> vượt giới hạn, không tự chạy
     afterResume.status = "dang-tao-canh-video";
     afterResume.scenes[1].status = "dang-tao";
-    upsertProject(afterResume);
-    jobQueueManager.recoverStalledProjectsOnStartup();
-    const r2 = jobQueueManager.autoResumeRecoveredProjects(policy);
+    await upsertProject(afterResume);
+    await jobQueueManager.recoverStalledProjectsOnStartup();
+    const r2 = await jobQueueManager.autoResumeRecoveredProjects(policy);
     assert.ok(r2.skipped.includes(resId) && !r2.resumed.includes(resId), "Lần 2 phải bị bỏ qua do vượt giới hạn");
     assert.equal(resumedRuns, 1);
     console.log("   -> Phục hồi sau restart, tự chạy tiếp 1 lần, giữ cảnh đã xong, dừng khi vượt giới hạn: PASS");
@@ -442,14 +448,14 @@ async function main() {
   } finally {
     for (const id of projectIds) {
       try {
-        deleteProject(id);
+        await deleteProject(id);
       } catch {
         // ignore
       }
     }
     for (const id of logoIds) {
       try {
-        deleteLogo(id);
+        await deleteLogo(id);
       } catch {
         // ignore
       }

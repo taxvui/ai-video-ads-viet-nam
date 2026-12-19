@@ -105,7 +105,7 @@ export async function analyzeUploadedCharacterVisualTraits(params: {
   userNotesVi?: string;
 }): Promise<ExtractedCharacterTraits> {
   const fallback = buildSafeFallbackTraitPrompt(params);
-  const apiKey = getServerConfig().geminiApiKey;
+  const apiKey = (await getServerConfig()).geminiApiKey;
 
   if (!apiKey || !params.imagePath || !fs.existsSync(params.imagePath)) {
     return fallback;
@@ -323,7 +323,7 @@ export async function getOrCreateCharacterHeadIdentityCutout(
       return characterImagePath;
     }
 
-    const apiKey = getServerConfig().geminiApiKey;
+    const apiKey = (await getServerConfig()).geminiApiKey;
     let cropBox: { ymin: number; xmin: number; ymax: number; xmax: number } | null =
       null;
     let hasVisibleClothing = false;

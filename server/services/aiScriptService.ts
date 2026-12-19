@@ -752,7 +752,7 @@ export async function generateAdScriptAndScenesWithAI(params: {
   performanceStyle: PerformanceStyle;
   syncMode?: VoiceSyncMode;
 }): Promise<{ script: AdScriptStructure; scenes: VideoScene[] }> {
-  const cfg = getServerConfig();
+  const cfg = await getServerConfig();
   if (!cfg.geminiApiKey) {
     throw new ProviderNotConfiguredError(
       "Google Gemini AI",

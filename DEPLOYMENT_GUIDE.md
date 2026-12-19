@@ -111,3 +111,36 @@ server {
   0 3 * * * cd /path/to/adv && npm run backup:db >> /var/log/ai-ads-backup.log 2>&1
   ```
 - **Lưu ý quan trọng:** Luôn sao lưu song song **CSDL (`storage/backups/`)** VÀ **khóa mã hóa (`APP_ENCRYPTION_KEY` hoặc `storage/.secrets/master.key`)**.
+
+---
+
+## 6. Triển khai lên Vercel (Turso + Vercel Blob)
+
+Dự án đã có sẵn `vercel.json`, entrypoint serverless `api/index.ts`, driver DB kép (`node:sqlite` / `@libsql/client` Turso), và driver lưu trữ kép (`storage/` cục bộ / `@vercel/blob` private).
+
+### Biến môi trường bắt buộc trên Vercel Project Settings
+
+| Biến | Bắt buộc | Ghi chú |
+|---|---|---|
+| `TURSO_DATABASE_URL` | Có | URL cơ sở dữ liệu Turso / libSQL (bền vững thay cho SQLite cục bộ). |
+| `TURSO_AUTH_TOKEN` | Có | Token kết nối Turso. |
+| `BLOB_READ_WRITE_TOKEN` | Có | Token của Vercel Blob store (chế độ **Private**). |
+| `APP_ENCRYPTION_KEY` | Có | Chuỗi ngẫu nhiên >= 32 ký tự để mã hóa AES-256-GCM khóa API (trùng khóa cục bộ nếu di trú DB). |
+| `ADMIN_PASSWORD` | Có | Mật khẩu quản trị đơn (Single Admin) để bảo vệ `/api/*` công khai. |
+| `CRON_SECRET` | Khuyến nghị | Chuỗi ngẫu nhiên >= 16 ký tự để bảo vệ `POST /api/internal/queue/step`. |
+
+### Di trú dữ liệu từ máy cục bộ lên Vercel (không xóa dữ liệu gốc)
+
+```bash
+# Chạy thử (dry-run)
+npm run migrate:vercel
+
+# Thực thi thật sau khi đặt biến môi trường Turso & Blob
+TURSO_DATABASE_URL=... TURSO_AUTH_TOKEN=... BLOB_READ_WRITE_TOKEN=... npm run migrate:vercel -- --apply
+```
+
+### Kiểm tra sau khi deploy
+
+Mở `https://<ten-mien-vercel>/api/health` — khi đủ biến môi trường, phản hồi sẽ có `"runtime": "vercel-serverless"`, `"vercelReady": true`, `"db": { "driver": "turso", "persistent": true }`, `"storage": { "driver": "vercel-blob", "persistent": true }`.
+
+> **Lưu ý giới hạn Vercel:** Mỗi lần gọi hàm chạy tối đa `300s` (Fluid Compute Hobby/Pro). Ghép video dài 60 giây hoặc tác vụ chờ AI kéo dài nhiều phút vẫn phù hợp nhất với máy chủ Docker/VPS (Mục 2–3).

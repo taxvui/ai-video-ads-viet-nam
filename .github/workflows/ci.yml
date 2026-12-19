@@ -40,10 +40,21 @@ jobs:
       - name: npm ci
         run: npm ci
 
-      - name: Typecheck
+      - name: Secret pattern scan (chặn lộ khóa API trong mã nguồn)
+        run: |
+          if git grep -n -E 'AIza[0-9A-Za-z_-]{30,}|sk-[0-9A-Za-z_-]{20,}|vn_sk_[0-9A-Za-z_-]{10,}|ghp_[0-9A-Za-z]{20,}|AKIA[0-9A-Z]{16}' -- ':!package-lock.json' ':!.github/workflows/ci.yml'; then
+            echo "::error::Phát hiện mẫu khóa bí mật trong mã nguồn đã track!"
+            exit 1
+          fi
+          echo "Không phát hiện mẫu khóa bí mật nào."
+
+      - name: Dependency audit (chặn lỗ hổng high/critical)
+        run: npm audit --audit-level=high
+
+      - name: Typecheck (bao gồm api/index.ts)
         run: npm run typecheck
 
-      - name: Build
+      - name: Build (dist/client)
         run: npm run build
 
       - name: Integrity tests (FFmpeg pipeline + logo gate)
@@ -55,8 +66,8 @@ jobs:
       - name: Logo multi-frame & queue tests
         run: npm run test:logo-queue
 
+      - name: Vercel serverless readiness tests
+        run: npm run test:vercel
+
       - name: Production integration tests (startup, security, video 9:16/16:9/1:1)
         run: npm run test:integration
-
-      - name: Dependency audit (báo cáo, không chặn build)
-        run: npm audit --audit-level=high || true

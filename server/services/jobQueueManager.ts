@@ -1,17 +1,21 @@
 import fs from "node:fs";
 import path from "node:path";
 import { v4 as uuidv4 } from "uuid";
-import { DIRS } from "../paths";
+import { DIRS, IS_VERCEL } from "../paths";
 import {
   getCharacterById,
+  getDbDriverInfo,
   getOutfitById,
   getProductById,
   getProjectById,
   getServerConfig,
   insertExportRecord,
   listProjects,
+  releaseProjectLease,
+  tryAcquireProjectLease,
   upsertProject,
 } from "../db";
+import { getStorageDriverInfo } from "../storageAdapter";
 import { VIDEO_TEMPLATES } from "../../shared/catalogs";
 import {
   buildFactGroundedDraftPlan,
@@ -153,7 +157,7 @@ class VideoJobQueueManager {
   /**
    * Phục hồi các dự án bị gián đoạn khi máy chủ khởi động lại (tránh treo vô hạn ở trạng thái đang chạy).
    */
-  public recoverStalledProjectsOnStartup(): number {
+  public async recoverStalledProjectsOnStartup(): Promise<number> {
     const runningStatuses = new Set([
       "trong-hang-doi",
       "dang-viet-kich-ban",
@@ -165,7 +169,7 @@ class VideoJobQueueManager {
     let recovered = 0;
     const recoveredIds: string[] = [];
     const nowIso = new Date().toISOString();
-    for (const prj of listProjects()) {
+    for (const prj of await listProjects()) {
       let modified = false;
       if (runningStatuses.has(prj.status)) {
         prj.status = "loi";
@@ -184,7 +188,7 @@ class VideoJobQueueManager {
         }
       }
       if (modified) {
-        upsertProject(prj);
+        await upsertProject(prj);
         recovered++;
       }
     }
@@ -196,25 +200,27 @@ class VideoJobQueueManager {
    * Tự động đưa lại vào hàng đợi các dự án vừa bị gián đoạn khi an toàn (gọi sau recoverStalledProjectsOnStartup,
    * chỉ khi máy chủ thật khởi động). Các cảnh đã hoàn tất được bỏ qua nên chỉ tạo tiếp phần còn thiếu.
    */
-  public autoResumeRecoveredProjects(policy: AutoResumePolicy = getAutoResumePolicy()): {
+  public async autoResumeRecoveredProjects(
+    policy: AutoResumePolicy = getAutoResumePolicy()
+  ): Promise<{
     resumed: string[];
     skipped: string[];
-  } {
+  }> {
     const resumed: string[] = [];
     const skipped: string[] = [];
     for (const id of this.lastRecoveredProjectIds) {
-      const prj = getProjectById(id);
+      const prj = await getProjectById(id);
       if (!prj || !shouldAutoResumeProject(prj, policy)) {
         skipped.push(id);
         continue;
       }
       prj.autoResumeCount = (prj.autoResumeCount ?? 0) + 1;
-      upsertProject(prj);
+      await upsertProject(prj);
       try {
-        const queued = this.enqueueFullProject(id);
+        const queued = await this.enqueueFullProject(id);
         if (queued.status === "trong-hang-doi") {
           queued.currentStepMessage = `Tự động chạy tiếp sau khi máy chủ khởi động lại (lần ${prj.autoResumeCount}/${policy.maxAutoResume})...`;
-          upsertProject(queued);
+          await upsertProject(queued);
           resumed.push(id);
         } else {
           skipped.push(id);
@@ -261,11 +267,12 @@ class VideoJobQueueManager {
     // Giữ nguyên trạng thái "trong-hang-doi" để lần khởi động sau phục hồi & tự chạy tiếp nếu an toàn
     const dropped = this.queue.splice(0, this.queue.length);
     for (const task of dropped) {
-      const prj = getProjectById(task.projectId);
-      if (prj && prj.status === "trong-hang-doi") {
-        prj.currentStepMessage = "Máy chủ đang bảo trì — tác vụ sẽ được phục hồi khi máy chủ khởi động lại";
-        upsertProject(prj);
-      }
+      void getProjectById(task.projectId).then(async (prj) => {
+        if (prj && prj.status === "trong-hang-doi") {
+          prj.currentStepMessage = "Máy chủ đang bảo trì — tác vụ sẽ được phục hồi khi máy chủ khởi động lại";
+          await upsertProject(prj);
+        }
+      });
     }
     // Dừng các tác vụ đang chạy tại điểm kiểm tra kế tiếp
     for (const ctrl of this.abortControllers.values()) {
@@ -273,26 +280,27 @@ class VideoJobQueueManager {
     }
   }
 
-  public enqueueFullProject(projectId: string): VideoProject {
+  public async enqueueFullProject(projectId: string): Promise<VideoProject> {
     if (this.shuttingDown) {
       throw new Error("Máy chủ đang tạm dừng để khởi động lại. Vui lòng thử lại sau giây lát.");
     }
-    const project = getProjectById(projectId);
+    const project = await getProjectById(projectId);
     if (!project) throw new Error("Không tìm thấy dự án video.");
     if (this.isProjectQueuedOrActive(projectId)) {
       throw new Error("Dự án này hiện đang nằm trong hàng đợi hoặc đang xử lý. Vui lòng chờ tác vụ hoàn tất.");
     }
 
     // Kiểm tra kết nối API thực tế ngay trước khi đưa vào hàng đợi (Mục XV: Không giả lập thành công khi chưa kết nối API!)
-    const cfg = getServerConfig();
+    const cfg = await getServerConfig();
     const videoProvider = getVideoProvider(project.videoProvider || cfg.defaultVideoProvider);
     const useNativeDialogue = project.voiceSettings.syncMode === "thoai-truc-tiep";
     const hasAnyTtsKey =
       useNativeDialogue || Boolean(cfg.vieneuApiKey || cfg.geminiApiKey);
+    const providerConfigured = await videoProvider.isConfigured();
 
-    if (!this.skipProviderCheckForTests && (!videoProvider.isConfigured() || !hasAnyTtsKey)) {
+    if (!this.skipProviderCheckForTests && (!providerConfigured || !hasAnyTtsKey)) {
       const missingParts: string[] = [];
-      if (!videoProvider.isConfigured()) {
+      if (!providerConfigured) {
         missingParts.push(`API Tạo Video AI (${videoProvider.displayName})`);
       }
       if (!hasAnyTtsKey) {
@@ -321,30 +329,44 @@ class VideoJobQueueManager {
     project.errorMessage = "";
     project.progressPercent = 4;
     project.currentStepMessage = "Dự án đã vào hàng đợi xử lý tự động...";
-    upsertProject(project);
+    await upsertProject(project);
+
+    if (IS_VERCEL && !this.skipProviderCheckForTests) {
+      const dbInfo = getDbDriverInfo();
+      const storageInfo = getStorageDriverInfo();
+      if (!dbInfo.persistent || !storageInfo.persistent) {
+        project.status = "tam-dung-chua-ket-noi-api";
+        project.errorMessage =
+          "Môi trường Vercel Serverless cần cấu hình đầy đủ TURSO_DATABASE_URL (cơ sở dữ liệu bền vững) và BLOB_READ_WRITE_TOKEN (lưu trữ tệp/video) trước khi tạo video AI. Ứng dụng không giả lập thành công khi thiếu hạ tầng lưu trữ bền vững.";
+        project.currentStepMessage = "Chờ cấu hình Turso và Vercel Blob trên Vercel";
+        return upsertProject(project);
+      }
+      this.dispatchVercelQueueStep(projectId, "full-pipeline");
+      return project;
+    }
 
     this.queue.push({
       id: uuidv4(),
       projectId,
       kind: "full-pipeline",
     });
-    this.pump();
+    void this.pump();
     return project;
   }
 
-  public enqueueSingleScene(projectId: string, sceneId: string): VideoProject {
+  public async enqueueSingleScene(projectId: string, sceneId: string): Promise<VideoProject> {
     if (this.shuttingDown) {
       throw new Error("Máy chủ đang tạm dừng để khởi động lại. Vui lòng thử lại sau giây lát.");
     }
-    const project = getProjectById(projectId);
+    const project = await getProjectById(projectId);
     if (!project) throw new Error("Không tìm thấy dự án video.");
     if (this.isProjectQueuedOrActive(projectId)) {
       throw new Error("Dự án này đang xử lý một tác vụ khác. Vui lòng chờ hoàn tất trước khi tạo lại cảnh.");
     }
 
-    const cfg = getServerConfig();
+    const cfg = await getServerConfig();
     const videoProvider = getVideoProvider(project.videoProvider || cfg.defaultVideoProvider);
-    if (!videoProvider.isConfigured()) {
+    if (!(await videoProvider.isConfigured())) {
       project.status = "tam-dung-chua-ket-noi-api";
       project.errorMessage = `Chưa kết nối khóa API ${videoProvider.displayName}. Vui lòng cấu hình trong 'Cài đặt tài khoản'.`;
       return upsertProject(project);
@@ -358,7 +380,7 @@ class VideoJobQueueManager {
     project.status = "trong-hang-doi";
     project.errorMessage = "";
     project.currentStepMessage = `Đang xếp hàng tạo lại riêng ${target.title}...`;
-    upsertProject(project);
+    await upsertProject(project);
 
     this.queue.push({
       id: uuidv4(),
@@ -366,15 +388,15 @@ class VideoJobQueueManager {
       kind: "single-scene",
       targetSceneId: sceneId,
     });
-    this.pump();
+    void this.pump();
     return project;
   }
 
-  public enqueueRecompose(projectId: string, regenerateVoice = false): VideoProject {
+  public async enqueueRecompose(projectId: string, regenerateVoice = false): Promise<VideoProject> {
     if (this.shuttingDown) {
       throw new Error("Máy chủ đang tạm dừng để khởi động lại. Vui lòng thử lại sau giây lát.");
     }
-    const project = getProjectById(projectId);
+    const project = await getProjectById(projectId);
     if (!project) throw new Error("Không tìm thấy dự án video.");
     if (this.isProjectQueuedOrActive(projectId)) {
       throw new Error("Dự án này đang xử lý một tác vụ khác. Vui lòng chờ hoàn tất trước khi dựng lại.");
@@ -383,7 +405,7 @@ class VideoJobQueueManager {
     project.status = "trong-hang-doi";
     project.errorMessage = "";
     project.currentStepMessage = "Đang xếp hàng cập nhật bản dựng hậu kỳ & kiểm định logo gốc...";
-    upsertProject(project);
+    await upsertProject(project);
 
     this.queue.push({
       id: uuidv4(),
@@ -391,13 +413,82 @@ class VideoJobQueueManager {
       kind: "recompose",
       regenerateVoice,
     });
-    this.pump();
+    void this.pump();
     return project;
   }
 
-  private pump(): void {
+  private dispatchVercelQueueStep(
+    projectId: string,
+    kind: "full-pipeline" | "single-scene" | "recompose",
+    options?: { targetSceneId?: string; regenerateVoice?: boolean }
+  ): void {
+    const cronSecret = process.env.CRON_SECRET?.trim() || "";
+    const host = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || "";
+    if (!cronSecret || !host) {
+      return;
+    }
+    const baseUrl = host.startsWith("http") ? host : `https://${host}`;
+    void fetch(`${baseUrl}/api/internal/queue/step`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cronSecret}`,
+      },
+      body: JSON.stringify({
+        projectId,
+        kind,
+        targetSceneId: options?.targetSceneId,
+        regenerateVoice: options?.regenerateVoice,
+      }),
+    }).catch((err) => {
+      console.error("[Vercel Queue Dispatch] Lỗi kích hoạt bước hàng đợi:", err);
+    });
+  }
+
+  /**
+   * Thực thi 1 bước xử lý dự án có khóa lease trong DB (chống chạy trùng trên Vercel Serverless / đa instance).
+   */
+  public async runProjectStepWithLease(
+    projectId: string,
+    kind: "full-pipeline" | "single-scene" | "recompose" = "full-pipeline",
+    options?: { targetSceneId?: string; regenerateVoice?: boolean; ttlMs?: number }
+  ): Promise<{ executed: boolean; reason?: string }> {
+    const ownerId = `worker-${uuidv4().slice(0, 8)}`;
+    const acquired = await tryAcquireProjectLease(
+      projectId,
+      ownerId,
+      options?.ttlMs ?? 300_000
+    );
+    if (!acquired) {
+      return { executed: false, reason: "Dự án đang được worker khác giữ khóa xử lý (lease active)." };
+    }
+    const controller = new AbortController();
+    this.abortControllers.set(projectId, controller);
+    this.activeProjects.add(projectId);
+    this.activeCount++;
+    try {
+      await this.taskRunner(
+        {
+          id: uuidv4(),
+          projectId,
+          kind,
+          targetSceneId: options?.targetSceneId,
+          regenerateVoice: options?.regenerateVoice,
+        },
+        controller.signal
+      );
+      return { executed: true };
+    } finally {
+      this.abortControllers.delete(projectId);
+      this.activeProjects.delete(projectId);
+      this.activeCount = Math.max(0, this.activeCount - 1);
+      await releaseProjectLease(projectId, ownerId);
+    }
+  }
+
+  private async pump(): Promise<void> {
     if (this.shuttingDown) return;
-    const maxConcurrency = Math.max(1, getServerConfig().maxQueueConcurrency || 2);
+    const maxConcurrency = Math.max(1, (await getServerConfig()).maxQueueConcurrency || 2);
     while (this.activeCount < maxConcurrency && this.queue.length > 0) {
       const nextIdx = this.queue.findIndex((t) => !this.activeProjects.has(t.projectId));
       if (nextIdx === -1) break;
@@ -416,26 +507,35 @@ class VideoJobQueueManager {
             `Tác vụ vượt quá thời gian tối đa ${minutes >= 1 ? `${minutes} phút` : `${Math.round(timeoutMs / 1000)} giây`} và đã được dừng. Các cảnh đã hoàn tất vẫn được giữ nguyên — vui lòng nhấn 'Thử lại'.`
           )
         );
-        const prj = getProjectById(task.projectId);
-        if (prj && prj.status !== "hoan-thanh") {
-          prj.status = "loi";
-          prj.errorMessage = (controller.signal.reason as Error)?.message || "Tác vụ vượt quá thời gian tối đa.";
-          prj.currentStepMessage = "Đã dừng do vượt quá thời gian tối đa";
-          upsertProject(prj);
-        }
+        void getProjectById(task.projectId).then(async (prj) => {
+          if (prj && prj.status !== "hoan-thanh") {
+            prj.status = "loi";
+            prj.errorMessage = (controller.signal.reason as Error)?.message || "Tác vụ vượt quá thời gian tối đa.";
+            prj.currentStepMessage = "Đã dừng do vượt quá thời gian tối đa";
+            await upsertProject(prj);
+          }
+        });
       }, timeoutMs);
       timeoutTimer.unref?.();
 
-      this.taskRunner(task, controller.signal)
+      const ownerId = `local-${task.id.slice(0, 8)}`;
+      void tryAcquireProjectLease(task.projectId, ownerId, Math.max(timeoutMs, 300_000))
+        .then((acquired) => {
+          if (!acquired) {
+            return;
+          }
+          return this.taskRunner(task, controller.signal);
+        })
         .catch((err) => {
           console.error(`[Hàng đợi tác vụ] Lỗi không mong muốn ở dự án ${task.projectId}:`, err);
         })
         .finally(() => {
           clearTimeout(timeoutTimer);
+          void releaseProjectLease(task.projectId, ownerId);
           this.abortControllers.delete(task.projectId);
           this.activeCount--;
           this.activeProjects.delete(task.projectId);
-          this.pump();
+          void this.pump();
         });
     }
   }
@@ -482,10 +582,10 @@ class VideoJobQueueManager {
     recognizedProduct?: ProductItem | null
   ): Promise<ReferenceAssetInput[]> {
     const refs: ReferenceAssetInput[] = [];
-    const character = getCharacterById(project.characterId);
-    const product = recognizedProduct || getProductById(project.productId);
+    const character = await getCharacterById(project.characterId);
+    const product = recognizedProduct || await getProductById(project.productId);
     const isFashion = isWearableFashionProduct(product);
-    const outfit = isFashion ? null : getOutfitById(project.outfitId);
+    const outfit = isFashion ? null : await getOutfitById(project.outfitId);
 
     // SLOT 1 (CỐ ĐỊNH XUYÊN SUỐT MỌI CẢNH): Ảnh chân dung Nhân vật
     if (character?.localFilePath && fs.existsSync(character.localFilePath)) {
@@ -600,23 +700,23 @@ class VideoJobQueueManager {
         throw reason instanceof Error ? reason : new TaskAbortedError("Tác vụ đã bị dừng.");
       }
     };
-    const project = getProjectById(task.projectId);
+    const project = await getProjectById(task.projectId);
     if (!project) return;
 
-    const cfg = getServerConfig();
+    const cfg = await getServerConfig();
     const retryLimit = Math.max(0, Math.min(4, cfg.autoRetryLimit ?? 2));
-    const rawProduct = getProductById(project.productId);
+    const rawProduct = await getProductById(project.productId);
     if (!rawProduct) {
       project.status = "loi";
       project.errorMessage = "Không tìm thấy hồ sơ sản phẩm được liên kết với dự án.";
-      upsertProject(project);
+ upsertProject(project);
       return;
     }
 
     const product = await ensureProductRecognizedForVideo(rawProduct);
     const isFashion = isWearableFashionProduct(product);
 
-    const rawCharacter = getCharacterById(project.characterId);
+    const rawCharacter = await getCharacterById(project.characterId);
     const character = rawCharacter
       ? await ensureSafeCharacterVisualTraits(rawCharacter)
       : null;
@@ -625,7 +725,7 @@ class VideoJobQueueManager {
       // Sản phẩm thời trang chính là trang phục người mẫu mặc -> gỡ trang phục rời (như tạp dề) khỏi dự án
       project.outfitId = "";
     }
-    const outfit = isFashion ? null : getOutfitById(project.outfitId);
+    const outfit = isFashion ? null : await getOutfitById(project.outfitId);
     const rawTemplate = VIDEO_TEMPLATES.find((t) => t.id === project.templateId) || null;
     const template =
       isFashion && (!rawTemplate || rawTemplate.group !== "thoi-trang")
@@ -720,7 +820,7 @@ class VideoJobQueueManager {
           2100
         );
       }
-      upsertProject(project);
+ upsertProject(project);
     }
 
     const synthesizeScenesAlignedTts = async () => {
@@ -732,7 +832,7 @@ class VideoJobQueueManager {
         throwIfAborted();
 
         project.currentStepMessage = `Đang tạo & căn khớp giọng đọc tiếng Việt cho ${sc.title}/${project.scenes.length}...`;
-        upsertProject(project);
+ upsertProject(project);
 
         const ttsRes = await this.runWithAutoRetry(
           `Giọng đọc ${sc.title}`,
@@ -747,7 +847,7 @@ class VideoJobQueueManager {
           (attempt) => {
             project.retryCount++;
             project.currentStepMessage = `Đang thử lại giọng đọc ${sc.title} (Lần ${attempt}/${retryLimit})...`;
-            upsertProject(project);
+ upsertProject(project);
           }
         );
 
@@ -769,7 +869,7 @@ class VideoJobQueueManager {
       project.voiceAudioPath = aligned.audioPath;
       project.voiceAudioUrl = aligned.audioUrl;
       project.script.normalizedTtsText = normalizedParts.join(" ");
-      upsertProject(project);
+ upsertProject(project);
     };
 
     try {
@@ -779,7 +879,7 @@ class VideoJobQueueManager {
           project.status = "dang-viet-kich-ban";
           project.progressPercent = 12;
           project.currentStepMessage = "AI đang phân tích sản phẩm, viết kịch bản tiếng Việt & chia phân cảnh...";
-          upsertProject(project);
+ upsertProject(project);
 
           const aiPlan = cfg.geminiApiKey
             ? await this.runWithAutoRetry(
@@ -801,7 +901,7 @@ class VideoJobQueueManager {
                 (attempt) => {
                   project.retryCount++;
                   project.currentStepMessage = `Đang tự động thử lại bước viết kịch bản (Lần ${attempt}/${retryLimit})...`;
-                  upsertProject(project);
+ upsertProject(project);
                 }
               )
             : buildFactGroundedDraftPlan({
@@ -820,7 +920,7 @@ class VideoJobQueueManager {
           project.script = aiPlan.script;
           project.scenes = aiPlan.scenes;
           project.subtitles = buildSubtitlesFromScenes(aiPlan.scenes);
-          upsertProject(project);
+ upsertProject(project);
         }
 
         // BƯỚC 2: Tổng hợp giọng đọc tiếng Việt căn khớp chính xác theo từng cảnh (Nếu dùng chế độ Thuyết minh TVC)
@@ -829,18 +929,18 @@ class VideoJobQueueManager {
           project.progressPercent = 24;
           project.currentStepMessage =
             "Đang tổng hợp giọng đọc tiếng Việt & căn khớp thời lượng chính xác theo từng phân cảnh...";
-          upsertProject(project);
+ upsertProject(project);
           await synthesizeScenesAlignedTts();
         } else {
           project.progressPercent = 26;
           project.currentStepMessage =
             "Chế độ Nhân vật thoại trực tiếp: Sẵn sàng kết xuất khẩu hình & tiếng nói đồng bộ trên từng cảnh...";
-          upsertProject(project);
+ upsertProject(project);
         }
 
         // BƯỚC 3: Tạo từng cảnh video bằng AI với ảnh chân dung gốc + khung neo đồng nhất Cảnh 1 + trang phục + sản phẩm
         project.status = "dang-tao-canh-video";
-        upsertProject(project);
+ upsertProject(project);
 
         const provider = getVideoProvider(project.videoProvider || cfg.defaultVideoProvider);
         let scene1AnchorPngPath = "";
@@ -876,7 +976,7 @@ class VideoJobQueueManager {
           sc.errorMessage = "";
           project.progressPercent = Math.round(32 + ((i + 0.2) / project.scenes.length) * 46);
           project.currentStepMessage = `Đang tạo video AI cho ${sc.title}/${project.scenes.length} (${sc.durationSec} giây)...`;
-          upsertProject(project);
+ upsertProject(project);
 
           const refsForThisScene = await this.collectNonLogoReferenceAssets(
             project,
@@ -899,7 +999,7 @@ class VideoJobQueueManager {
                 sc.retryCount++;
                 project.retryCount++;
                 project.currentStepMessage = `Đang tự động thử lại ${sc.title} (Lần ${attempt}/${retryLimit}): ${err.message}`;
-                upsertProject(project);
+ upsertProject(project);
               }
             );
 
@@ -910,7 +1010,7 @@ class VideoJobQueueManager {
             sc.trimEndSec = sc.durationSec;
             sc.status = "hoan-thanh";
             project.progressPercent = Math.round(32 + ((i + 1) / project.scenes.length) * 46);
-            upsertProject(project);
+ upsertProject(project);
 
             if (i === 0 && project.scenes.length > 1) {
               const candidateAnchor = path.join(
@@ -927,7 +1027,7 @@ class VideoJobQueueManager {
             sc.status = "loi";
             sc.errorMessage =
               sceneErr instanceof Error ? sceneErr.message : "Lỗi kết xuất phân cảnh";
-            upsertProject(project);
+ upsertProject(project);
             throw sceneErr;
           }
         }
@@ -941,7 +1041,7 @@ class VideoJobQueueManager {
         project.currentStepMessage = `Đang tạo lại riêng ${sc.title} bằng AI...`;
         sc.status = "dang-tao";
         sc.errorMessage = "";
-        upsertProject(project);
+ upsertProject(project);
 
         const provider = getVideoProvider(project.videoProvider || cfg.defaultVideoProvider);
         let anchorForSingle = "";
@@ -984,7 +1084,7 @@ class VideoJobQueueManager {
             sc.retryCount++;
             project.retryCount++;
             project.currentStepMessage = `Đang thử lại ${sc.title} (Lần ${attempt}/${retryLimit})...`;
-            upsertProject(project);
+ upsertProject(project);
           }
         );
 
@@ -994,7 +1094,7 @@ class VideoJobQueueManager {
         sc.trimStartSec = 0;
         sc.trimEndSec = sc.durationSec;
         sc.status = "hoan-thanh";
-        upsertProject(project);
+ upsertProject(project);
 
         if (syncMode !== "thoai-truc-tiep") {
           await synthesizeScenesAlignedTts();
@@ -1005,7 +1105,7 @@ class VideoJobQueueManager {
           project.progressPercent = 55;
           project.currentStepMessage =
             "Đang tổng hợp lại giọng đọc tiếng Việt căn chuẩn theo từng phân cảnh...";
-          upsertProject(project);
+ upsertProject(project);
           await synthesizeScenesAlignedTts();
         }
       }
@@ -1024,7 +1124,7 @@ class VideoJobQueueManager {
       project.status = "dang-ghep-logo-va-dung-phim";
       project.progressPercent = 84;
       project.currentStepMessage = "Đang ghép cảnh, hòa âm giọng đọc, nhạc nền & phụ đề tiếng Việt...";
-      upsertProject(project);
+ upsertProject(project);
 
       const rawResult = await composeRawVideoWithoutLogo({
         projectId: project.id,
@@ -1049,7 +1149,7 @@ class VideoJobQueueManager {
       project.progressPercent = 94;
       project.currentStepMessage =
         "Đang ghép lớp phủ Logo gốc độc lập & kiểm định độ nguyên vẹn SHA-256, tỷ lệ khung...";
-      upsertProject(project);
+ upsertProject(project);
 
       const finalExport = await compositeOriginalLogoAndVerifyExport({
         projectId: project.id,
@@ -1086,7 +1186,7 @@ class VideoJobQueueManager {
       project.currentStepMessage = project.logoOverlay.enabled
         ? "Đã hoàn tất video MP4: tệp logo nguồn khớp SHA-256 và logo trên video đạt kiểm định nhiều khung hình."
         : "Đã hoàn tất video MP4 (dự án không gắn logo).";
-      upsertProject(project);
+ upsertProject(project);
 
       const exportRecord: ExportedVideoRecord = {
         id: `exp-${uuidv4().slice(0, 8)}`,
@@ -1107,7 +1207,7 @@ class VideoJobQueueManager {
         logoIntegrity: finalExport.logoIntegrityReport,
         createdAt: new Date().toISOString(),
       };
-      insertExportRecord(exportRecord);
+ insertExportRecord(exportRecord);
     } catch (err) {
       if (err instanceof ProviderNotConfiguredError) {
         project.status = "tam-dung-chua-ket-noi-api";
@@ -1127,7 +1227,7 @@ class VideoJobQueueManager {
           err instanceof Error ? err.message : "Đã xảy ra lỗi trong quá trình xử lý video.";
         project.currentStepMessage = "Tác vụ gặp lỗi — Bạn có thể nhấn 'Thử lại' hoặc tạo lại từng cảnh";
       }
-      upsertProject(project);
+ upsertProject(project);
     }
   }
 }
@@ -1142,7 +1242,7 @@ export async function exportCompletedProjectToPlatform(
   projectId: string,
   targetPlatformId: ExportPlatformPresetId
 ): Promise<ExportedVideoRecord> {
-  const project = getProjectById(projectId);
+  const project = await getProjectById(projectId);
   if (!project) throw new Error("Không tìm thấy dự án video.");
 
   const rawResult = await composeRawVideoWithoutLogo({
@@ -1202,5 +1302,5 @@ export async function exportCompletedProjectToPlatform(
     createdAt: new Date().toISOString(),
   };
 
-  return insertExportRecord(record);
+  return await insertExportRecord(record);
 }

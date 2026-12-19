@@ -53,7 +53,7 @@ export interface GeneratedSceneClip {
 export interface VideoGenerationProvider {
   readonly id: VideoProviderId;
   readonly displayName: string;
-  isConfigured(): boolean;
+  isConfigured(): Promise<boolean>;
   generateSceneClip(req: SceneGenerationRequest): Promise<GeneratedSceneClip>;
 }
 
@@ -308,7 +308,7 @@ export async function extractExactGarmentFlatLayFromProductImage(
     if (!sourceGarmentImagePath || !fs.existsSync(sourceGarmentImagePath)) {
       return null;
     }
-    const apiKey = getServerConfig().geminiApiKey;
+    const apiKey = (await getServerConfig()).geminiApiKey;
     const ai =
       existingAiClient ||
       (apiKey
@@ -403,12 +403,12 @@ class GeminiOmniFlashProvider implements VideoGenerationProvider {
   public readonly id: VideoProviderId = "gemini-omni";
   public readonly displayName = "Google Gemini Omni 1.2 Flash";
 
-  public isConfigured(): boolean {
-    return Boolean(getServerConfig().geminiApiKey);
+  public async isConfigured(): Promise<boolean> {
+    return Boolean((await getServerConfig()).geminiApiKey);
   }
 
   public async generateSceneClip(req: SceneGenerationRequest): Promise<GeneratedSceneClip> {
-    const apiKey = getServerConfig().geminiApiKey;
+    const apiKey = (await getServerConfig()).geminiApiKey;
     if (!apiKey) {
       throw new ProviderNotConfiguredError(
         this.displayName,
@@ -633,7 +633,7 @@ class GeminiOmniFlashProvider implements VideoGenerationProvider {
         } catch {
           // Bước B: Nếu chính sách của Google Gemini vẫn chặn kết xuất video trực tiếp cho sản phẩm đồ bơi/ren mỏng này,
           // TUYỆT ĐỐI KHÔNG bỏ ảnh sản phẩm để bịa ra trang phục khác! Nếu máy chủ đã kết nối Kling AI, tự động chuyển cảnh này sang Kling Video O1 Omni để giữ đúng 100% Nhân vật + 100% Sản phẩm thật!
-          if (PROVIDERS.kling.isConfigured()) {
+          if (await PROVIDERS.kling.isConfigured()) {
             return PROVIDERS.kling.generateSceneClip(req);
           }
           throw new Error(
@@ -899,12 +899,12 @@ class KlingAiVideoProvider implements VideoGenerationProvider {
   public readonly id: VideoProviderId = "kling";
   public readonly displayName = "Kling AI (Máy chủ Quốc tế Singapore)";
 
-  public isConfigured(): boolean {
-    return Boolean(getServerConfig().klingApiKey);
+  public async isConfigured(): Promise<boolean> {
+    return Boolean((await getServerConfig()).klingApiKey);
   }
 
   public async generateSceneClip(req: SceneGenerationRequest): Promise<GeneratedSceneClip> {
-    const rawKey = getServerConfig().klingApiKey;
+    const rawKey = (await getServerConfig()).klingApiKey;
     const apiKey = rawKey ? stripBearerPrefix(rawKey) : "";
     if (!apiKey) {
       throw new ProviderNotConfiguredError(

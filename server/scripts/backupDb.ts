@@ -11,17 +11,17 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function main(): void {
+async function main(): Promise<void> {
   let exitCode = 0;
   try {
-    console.log("Đang tạo bản sao lưu cơ sở dữ liệu SQLite...");
-    const backupPath = backupDatabase("manual");
+    console.log("Đang tạo bản sao lưu cơ sở dữ liệu...");
+    const backupPath = await backupDatabase("manual");
     const backupSizeBytes = fs.existsSync(backupPath)
       ? fs.statSync(backupPath).size
       : 0;
 
     console.log("Đang kiểm tra tính toàn vẹn cơ sở dữ liệu...");
-    const integrity = checkDatabaseIntegrity();
+    const integrity = await checkDatabaseIntegrity();
 
     console.log("\n========================================================");
     console.log("  KẾT QUẢ SAO LƯU CƠ SỞ DỮ LIỆU - AI VIDEO ADS VIỆT NAM");
@@ -29,7 +29,7 @@ function main(): void {
     console.log(`Tệp sao lưu      : ${backupPath}`);
     console.log(`Kích thước backup: ${formatBytes(backupSizeBytes)}`);
     console.log(`Kích thước DB gốc: ${formatBytes(integrity.dbSizeBytes)}`);
-    console.log(`Chế độ journal   : ${integrity.journalMode}`);
+    console.log(`Chế độ / driver  : ${integrity.driver} (${integrity.journalMode})`);
     console.log(
       `Toàn vẹn (check) : ${integrity.ok ? "HỢP LỆ (OK)" : "LỖI"} - ${integrity.result}`
     );
@@ -46,10 +46,10 @@ function main(): void {
     );
     exitCode = 1;
   } finally {
-    closeDatabase();
+    await closeDatabase();
   }
 
   process.exit(exitCode);
 }
 
-main();
+void main();

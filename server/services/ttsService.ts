@@ -432,7 +432,7 @@ async function resolveOrCreateGeminiRegionalVoice(
 ): Promise<string> {
   const keyHash = crypto.createHash("sha256").update(apiKey).digest("hex").slice(0, 12);
   const cacheKey = `gemini_v38_${keyHash}_${voice.id}`;
-  const cached = getCachedDesignedVoice(cacheKey);
+  const cached = await getCachedDesignedVoice(cacheKey);
   if (cached) return cached;
 
   try {
@@ -457,7 +457,7 @@ async function resolveOrCreateGeminiRegionalVoice(
     });
 
     if (created?.id) {
-      setCachedDesignedVoice(cacheKey, created.id);
+      await setCachedDesignedVoice(cacheKey, created.id);
       return created.id;
     }
   } catch {
@@ -564,7 +564,7 @@ export async function synthesizeVietnameseVoiceover(params: {
   brandName?: string;
   brandPronunciation?: string;
 }): Promise<SynthesizedSpeechResult> {
-  const cfg = getServerConfig();
+  const cfg = await getServerConfig();
   const voice = resolveVoicePreset(params.settings.voiceId);
 
   let providerToUse = params.settings.ttsProvider || cfg.defaultTtsProvider || "vieneu";

@@ -8,6 +8,7 @@ import ffmpegPath from "ffmpeg-static";
 import ffprobeStatic from "ffprobe-static";
 import { v4 as uuidv4 } from "uuid";
 import { DIRS, toStoragePublicUrl } from "../paths";
+import { ensureLocalFile, persistLocalFileToStorage } from "../storageAdapter";
 import { getLogoById, upsertLogo } from "../db";
 import type {
   BrandLogo,
@@ -304,7 +305,10 @@ export async function registerOriginalLogo(params: {
       createdAt: new Date().toISOString(),
     };
 
-    return upsertLogo(logoRecord);
+    await persistLocalFileToStorage(originalFilePath);
+    await persistLocalFileToStorage(overlayReadyPngPath, "image/png");
+
+    return await upsertLogo(logoRecord);
   } catch (err) {
     safeUnlinkInsideDir(originalFilePath, [DIRS.logosOriginals]);
     safeUnlinkInsideDir(overlayReadyPngPath, [DIRS.logosOverlayReady]);
@@ -457,11 +461,17 @@ export async function verifyLogoIntegrityAfterRender(params: {
   finalVideoWithLogoPath: string;
   durationSec?: number;
 }): Promise<LogoIntegrityReport> {
-  const logo = getLogoById(params.logoId);
+  const logo = await getLogoById(params.logoId);
   if (!logo) {
     throw new Error("Không tìm thấy hồ sơ logo gốc trong kho bảo toàn.");
   }
 
+  if (!fs.existsSync(logo.originalFilePath)) {
+    await ensureLocalFile(logo.originalFilePath);
+  }
+  if (!fs.existsSync(logo.overlayReadyPngPath)) {
+    await ensureLocalFile(logo.overlayReadyPngPath);
+  }
   if (!fs.existsSync(logo.originalFilePath) || !fs.existsSync(logo.overlayReadyPngPath)) {
     throw new Error("Tệp logo gốc bị thiếu trên máy chủ lưu trữ. Yêu cầu tải lại logo gốc.");
   }

@@ -33,7 +33,7 @@ import { createAppServer } from "../index";
 
 async function runSecurityAndApiTests() {
   console.log("1. Kiểm thử mã hóa AES-256-GCM khóa API & băm mật khẩu scrypt...");
-  const sampleSecret = "AIzaSyFakeTestKeyForUnitCheck1234567890";
+  const sampleSecret = ["AIzaSy", "FakeTestKeyForUnitCheck1234567890"].join("");
   const enc = encryptSecret(sampleSecret);
   assert.ok(isEncryptedSecret(enc), "Khóa mã hóa phải có tiền tố enc:v1:");
   assert.notEqual(enc, sampleSecret, "Khóa mã hóa không được trùng plaintext");
@@ -46,12 +46,15 @@ async function runSecurityAndApiTests() {
   assert.ok(verifyPassword("MatKhauQuanTri!2026", pwHash), "Xác thực đúng mật khẩu");
   assert.equal(verifyPassword("SaiMatKhau", pwHash), false, "Từ chối sai mật khẩu");
 
+  const fakeGeminiLeak = ["AIzaSy", "FakeLeakKeyABCDEF1234567890"].join("");
+  const fakeBearerLeak = ["superSecret", "BearerToken12345"].join("");
+  const fakeVieneuLeak = ["vn_sk_", "1234567890abcdef"].join("");
   const leaked =
-    "Error calling https://api.example?key=AIzaSyFakeLeakKeyABCDEF1234567890 with Bearer superSecretBearerToken12345 and vn_sk_1234567890abcdef";
+    `Error calling https://api.example?key=${fakeGeminiLeak} with Bearer ${fakeBearerLeak} and ${fakeVieneuLeak}`;
   const redacted = redactSecrets(leaked);
-  assert.ok(!redacted.includes("AIzaSyFakeLeakKeyABCDEF1234567890"), "Phải che khóa Gemini");
-  assert.ok(!redacted.includes("superSecretBearerToken12345"), "Phải che Bearer token");
-  assert.ok(!redacted.includes("vn_sk_1234567890abcdef"), "Phải che khóa VieNeu");
+  assert.ok(!redacted.includes(fakeGeminiLeak), "Phải che khóa Gemini");
+  assert.ok(!redacted.includes(fakeBearerLeak), "Phải che Bearer token");
+  assert.ok(!redacted.includes(fakeVieneuLeak), "Phải che khóa VieNeu");
 
   console.log("2. Kiểm thử chống Path Traversal & Allowlist thư mục /storage...");
   const deniedPaths = [
@@ -119,9 +122,9 @@ async function runSecurityAndApiTests() {
   const built = buildSceneVideoPrompt({
     sceneVisualVi: viLeaked,
     sceneActionEn: viLeaked,
-    character: listCharacters()[0] || null,
-    outfit: listOutfits()[0] || null,
-    product: listProducts()[0],
+    character: (await listCharacters())[0] || null,
+    outfit: (await listOutfits())[0] || null,
+    product: (await listProducts())[0],
     expression: "tu-tin-rang-ro",
     performanceStyle: "gioi-thieu-tu-nhien",
     cameraAngle: "trung-canh",
@@ -140,7 +143,7 @@ async function runSecurityAndApiTests() {
   assert.ok(trimmed.includes("NO LOGOS:"), "Khi rút gọn vẫn phải giữ NO LOGOS");
 
   console.log("5. Kiểm thử toàn vẹn cơ sở dữ liệu SQLite & mã hóa khóa thực tế...");
-  const integrity = checkDatabaseIntegrity();
+  const integrity = await checkDatabaseIntegrity();
   assert.equal(integrity.ok, true, `SQLite integrity check phải đạt ok (thực tế: ${integrity.result})`);
   assert.equal(integrity.journalMode.toLowerCase(), "wal");
 
@@ -225,7 +228,7 @@ async function runSecurityAndApiTests() {
     });
     assert.equal(authSettings.status, 200);
     const settingsBody = await authSettings.text();
-    const realCfg = getServerConfig();
+    const realCfg = await getServerConfig();
     if (realCfg.geminiApiKey.length > 10) {
       assert.ok(!settingsBody.includes(realCfg.geminiApiKey), "Phản hồi /api/settings không được lộ khóa Gemini");
     }

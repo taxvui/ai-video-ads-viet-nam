@@ -1,11 +1,19 @@
 import express, { type NextFunction, type Request, type Response } from "express";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import multer from "multer";
 import sharp from "sharp";
 import { GoogleGenAI } from "@google/genai";
 import { v4 as uuidv4 } from "uuid";
-import { DIRS, ROOT_DIR, STORAGE_DIR, ensureStorageDirs, toStoragePublicUrl } from "./paths";
+import { DIRS, IS_VERCEL, ROOT_DIR, STORAGE_DIR, ensureStorageDirs, toStoragePublicUrl } from "./paths";
+import {
+  deleteStorageObject,
+  getStorageDriverInfo,
+  isBlobStorageEnabled,
+  persistLocalFileToStorage,
+  readStorageObject,
+} from "./storageAdapter";
 import {
   checkDatabaseIntegrity,
   closeDatabase,
@@ -15,7 +23,9 @@ import {
   deleteOutfit,
   deleteProduct,
   deleteProject,
+  ensureDbReady,
   getCharacterById,
+  getDbDriverInfo,
   getLogoById,
   getOutfitById,
   getProductById,
@@ -150,8 +160,8 @@ function sanitizePastedSecretKey(raw: unknown): string {
     .trim();
 }
 
-function buildPublicSettings(): AccountSettingsPublic {
-  const cfg = getServerConfig();
+async function buildPublicSettings(): Promise<AccountSettingsPublic> {
+  const cfg = await getServerConfig();
   const providers: ProviderStatusInfo[] = [
     {
       id: "gemini",
@@ -214,6 +224,9 @@ async function saveUploadedImageNormalized(
   }
   const filePath = path.join(destDir, `${prefix}_${uuidv4().slice(0, 8)}.png`);
   await sharp(buffer).rotate().png().toFile(filePath);
+  if (isBlobStorageEnabled()) {
+    await persistLocalFileToStorage(filePath, "image/png");
+  }
   return {
     filePath,
     publicUrl: toStoragePublicUrl(filePath),
@@ -237,7 +250,8 @@ export async function createAppServer() {
     decrypt: decryptSecret,
     isEncrypted: isEncryptedSecret,
   });
-  const migratedSecrets = migratePlaintextSecretsToEncrypted();
+  await ensureDbReady();
+  const migratedSecrets = await migratePlaintextSecretsToEncrypted();
   if (migratedSecrets > 0) {
     console.log(
       `[Bảo mật] Đã tự động mã hóa AES-256-GCM cho ${migratedSecrets} khóa API trong cơ sở dữ liệu.`
@@ -247,7 +261,9 @@ export async function createAppServer() {
   initAdminAuth();
   await initializeSeedData();
 
-  const recoveredJobs = jobQueueManager.recoverStalledProjectsOnStartup();
+  const recoveredJobs = IS_VERCEL
+    ? 0
+    : await jobQueueManager.recoverStalledProjectsOnStartup();
   if (recoveredJobs > 0) {
     console.log(
       `[Hàng đợi] Đã phục hồi an toàn ${recoveredJobs} dự án bị gián đoạn từ phiên trước.`
@@ -297,8 +313,10 @@ export async function createAppServer() {
   });
 
   // Tuyến kiểm tra sức khỏe hệ thống (không yêu cầu đăng nhập, không lộ bí mật)
-  app.get("/api/health", (_req, res) => {
-    const dbCheck = checkDatabaseIntegrity();
+  app.get("/api/health", async (_req, res) => {
+    const dbCheck = await checkDatabaseIntegrity();
+    const dbDriver = getDbDriverInfo();
+    const storageDriver = getStorageDriverInfo();
     const queue = jobQueueManager.getQueueSnapshot();
     const authRequired = isAuthRequired();
     const authMode = authRequired
@@ -306,16 +324,41 @@ export async function createAppServer() {
       : process.env.NODE_ENV === "production"
       ? "production-loopback-or-token"
       : "local-loopback-only";
+    const encryptionKeyConfigured = Boolean(process.env.APP_ENCRYPTION_KEY?.trim());
+    const vercelReady =
+      !IS_VERCEL ||
+      (dbDriver.persistent && storageDriver.persistent && encryptionKeyConfigured);
+    const warnings: string[] = [];
+    if (IS_VERCEL) {
+      if (!dbDriver.persistent) {
+        warnings.push("Thiếu TURSO_DATABASE_URL (cơ sở dữ liệu đang chạy tạm trên /tmp).");
+      }
+      if (!storageDriver.persistent) {
+        warnings.push("Thiếu BLOB_READ_WRITE_TOKEN (tệp tải lên và video đang lưu tạm trên /tmp).");
+      }
+      if (!encryptionKeyConfigured) {
+        warnings.push("Thiếu APP_ENCRYPTION_KEY (khóa mã hóa API chưa cố định giữa các cold start).");
+      }
+    }
     const ok = dbCheck.ok;
     res.status(ok ? 200 : 503).json({
       status: ok ? "ok" : "degraded",
       uptimeSec: Math.round(process.uptime()),
       nodeEnv: process.env.NODE_ENV || "development",
+      runtime: IS_VERCEL ? "vercel-serverless" : "node-server",
+      vercelReady,
+      warnings,
       authRequired,
       authMode,
       db: {
         ok: dbCheck.ok,
+        driver: dbDriver.driver,
+        persistent: dbDriver.persistent,
         journalMode: dbCheck.journalMode,
+      },
+      storage: {
+        driver: storageDriver.driver,
+        persistent: storageDriver.persistent,
       },
       queue,
       timestamp: new Date().toISOString(),
@@ -327,6 +370,53 @@ export async function createAppServer() {
   app.post("/api/auth/login", loginHandler);
   app.post("/api/auth/logout", logoutHandler);
 
+  // Tuyến xử lý 1 bước hàng đợi bảo vệ bằng CRON_SECRET (cho Vercel Serverless / tác vụ bền vững)
+  app.post("/api/internal/queue/step", async (req, res) => {
+    const expectedSecret = process.env.CRON_SECRET?.trim() || "";
+    const authHeader = String(req.headers.authorization || "");
+    const presented = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    const expectedBuf = Buffer.from(expectedSecret, "utf8");
+    const presentedBuf = Buffer.from(presented, "utf8");
+    const secretOk =
+      expectedSecret.length >= 16 &&
+      expectedBuf.length === presentedBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, presentedBuf);
+
+    if (!secretOk) {
+      res.status(401).json({ error: "Không có quyền kích hoạt bước xử lý nội bộ." });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      projectId?: string;
+      kind?: "full-pipeline" | "single-scene" | "recompose";
+      targetSceneId?: string;
+      regenerateVoice?: boolean;
+    };
+    const projectId = String(body.projectId || "").trim();
+    if (!projectId) {
+      res.status(400).json({ error: "Thiếu projectId." });
+      return;
+    }
+
+    try {
+      const outcome = await jobQueueManager.runProjectStepWithLease(
+        projectId,
+        body.kind || "full-pipeline",
+        {
+          targetSceneId: body.targetSceneId,
+          regenerateVoice: Boolean(body.regenerateVoice),
+        }
+      );
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: safeErrorText(err, "Lỗi xử lý bước hàng đợi."),
+      });
+    }
+  });
+
   // Bảo vệ TOÀN BỘ tuyến /api còn lại bằng xác thực + giới hạn tốc độ
   app.use("/api", generalApiLimiter, requireAuthMiddleware);
   app.use("/api/settings/test-gemini", keyTestLimiter);
@@ -336,7 +426,7 @@ export async function createAppServer() {
   app.use("/api/tts/preview", aiGenerationLimiter);
 
   // Phục vụ tệp /storage THEO DANH SÁCH TRẮNG CHẶT CHẼ (CHẶN TUYỆT ĐỐI db, .secrets, backups, temp, *.sqlite*, *.key, *.env!)
-  app.get("/storage/{*relPath}", (req, res) => {
+  app.get("/storage/{*relPath}", async (req, res) => {
     const rawParam = (req.params as Record<string, string | string[]>).relPath;
     const relPath = Array.isArray(rawParam) ? rawParam.join("/") : String(rawParam || "");
 
@@ -351,13 +441,8 @@ export async function createAppServer() {
       return;
     }
 
-    if (!fs.existsSync(safeAbsPath) || !fs.statSync(safeAbsPath).isFile()) {
-      res.status(404).json({ error: "Không tìm thấy tệp tài nguyên." });
-      return;
-    }
-
-    // Nếu là tệp SVG, cô lập sandbox CSP để ngăn mọi mã script nếu được mở trực tiếp
-    if (safeAbsPath.toLowerCase().endsWith(".svg")) {
+    const isSvg = safeAbsPath.toLowerCase().endsWith(".svg");
+    if (isSvg) {
       res.setHeader(
         "Content-Security-Policy",
         "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox"
@@ -365,22 +450,63 @@ export async function createAppServer() {
       res.setHeader("Content-Type", "image/svg+xml");
     }
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.sendFile(safeAbsPath);
+
+    if (fs.existsSync(safeAbsPath) && fs.statSync(safeAbsPath).isFile()) {
+      res.sendFile(safeAbsPath);
+      return;
+    }
+
+    try {
+      const obj = await readStorageObject(relPath);
+      if (!obj) {
+        res.status(404).json({ error: "Không tìm thấy tệp tài nguyên." });
+        return;
+      }
+      if (!isSvg) {
+        res.setHeader("Content-Type", obj.contentType);
+      }
+      res.setHeader("Accept-Ranges", "bytes");
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && rangeHeader.startsWith("bytes=")) {
+        const [startStr, endStr] = rangeHeader.replace(/bytes=/, "").split("-");
+        const start = parseInt(startStr, 10);
+        const end = endStr ? parseInt(endStr, 10) : obj.size - 1;
+        if (
+          Number.isFinite(start) &&
+          Number.isFinite(end) &&
+          start >= 0 &&
+          end >= start &&
+          end < obj.size
+        ) {
+          res.status(206);
+          res.setHeader("Content-Range", `bytes ${start}-${end}/${obj.size}`);
+          res.setHeader("Content-Length", String(end - start + 1));
+          res.end(obj.buffer.subarray(start, end + 1));
+          return;
+        }
+      }
+      res.setHeader("Content-Length", String(obj.size));
+      res.end(obj.buffer);
+    } catch (err) {
+      res.status(502).json({
+        error: safeErrorText(err, "Không thể đọc tài nguyên từ kho lưu trữ đám mây."),
+      });
+    }
   });
 
   // 1. Dữ liệu khởi tạo tổng hợp cho toàn bộ ứng dụng
-  app.get("/api/bootstrap", (_req, res) => {
+  app.get("/api/bootstrap", async (_req, res) => {
     res.json({
-      characters: listCharacters(),
-      outfits: listOutfits(),
-      products: listProducts(),
-      logos: listLogos(),
+      characters: await listCharacters(),
+      outfits: await listOutfits(),
+      products: await listProducts(),
+      logos: await listLogos(),
       templates: VIDEO_TEMPLATES,
       voices: VIETNAMESE_VOICES,
       musicTracks: ensureMusicLibrary(),
-      projects: listProjects(),
-      exports: listExports(),
-      settings: buildPublicSettings(),
+      projects: await listProjects(),
+      exports: await listExports(),
+      settings: await buildPublicSettings(),
       queue: jobQueueManager.getQueueSnapshot(),
     });
   });
@@ -434,7 +560,7 @@ export async function createAppServer() {
         createdAt: new Date().toISOString(),
       };
 
-      upsertCharacter(character);
+      await upsertCharacter(character);
       res.json({ character });
     } catch (err) {
       res.status(500).json({
@@ -443,19 +569,19 @@ export async function createAppServer() {
     }
   });
 
-  app.patch("/api/characters/:id/favorite", (req, res) => {
-    const existing = getCharacterById(req.params.id);
+  app.patch("/api/characters/:id/favorite", async (req, res) => {
+    const existing = await getCharacterById(req.params.id);
     if (!existing) {
       res.status(404).json({ error: "Không tìm thấy nhân vật." });
       return;
     }
     existing.isFavorite = !existing.isFavorite;
-    upsertCharacter(existing);
+    await upsertCharacter(existing);
     res.json({ character: existing });
   });
 
-  app.delete("/api/characters/:id", (req, res) => {
-    deleteCharacter(req.params.id);
+  app.delete("/api/characters/:id", async (req, res) => {
+    await deleteCharacter(req.params.id);
     res.json({ ok: true });
   });
 
@@ -494,7 +620,7 @@ export async function createAppServer() {
         createdAt: new Date().toISOString(),
       };
 
-      upsertOutfit(outfit);
+      await upsertOutfit(outfit);
       res.json({ outfit });
     } catch (err) {
       res.status(500).json({
@@ -503,19 +629,19 @@ export async function createAppServer() {
     }
   });
 
-  app.patch("/api/outfits/:id/favorite", (req, res) => {
-    const existing = getOutfitById(req.params.id);
+  app.patch("/api/outfits/:id/favorite", async (req, res) => {
+    const existing = await getOutfitById(req.params.id);
     if (!existing) {
       res.status(404).json({ error: "Không tìm thấy trang phục." });
       return;
     }
     existing.isFavorite = !existing.isFavorite;
-    upsertOutfit(existing);
+    await upsertOutfit(existing);
     res.json({ outfit: existing });
   });
 
-  app.delete("/api/outfits/:id", (req, res) => {
-    deleteOutfit(req.params.id);
+  app.delete("/api/outfits/:id", async (req, res) => {
+    await deleteOutfit(req.params.id);
     res.json({ ok: true });
   });
 
@@ -544,8 +670,8 @@ export async function createAppServer() {
     }
   });
 
-  app.patch("/api/logos/:id", (req, res) => {
-    const logo = getLogoById(req.params.id);
+  app.patch("/api/logos/:id", async (req, res) => {
+    const logo = await getLogoById(req.params.id);
     if (!logo) {
       res.status(404).json({ error: "Không tìm thấy hồ sơ logo gốc." });
       return;
@@ -561,12 +687,12 @@ export async function createAppServer() {
         Math.max(5, Number(req.body.defaultScalePercent) || 15)
       );
     }
-    upsertLogo(logo);
+    await upsertLogo(logo);
     res.json({ logo });
   });
 
-  app.delete("/api/logos/:id", (req, res) => {
-    deleteLogo(req.params.id);
+  app.delete("/api/logos/:id", async (req, res) => {
+    await deleteLogo(req.params.id);
     res.json({ ok: true });
   });
 
@@ -651,7 +777,7 @@ export async function createAppServer() {
         updatedAt: now,
       };
 
-      upsertProduct(item);
+      await upsertProduct(item);
       const enriched = await enrichProductWithAutoRecognition(item, {
         autoOverrideIndustry: req.body.autoDetectIndustry !== "false",
       });
@@ -690,7 +816,7 @@ export async function createAppServer() {
 
   app.put("/api/products/:id", productFieldsUpload, async (req, res) => {
     try {
-      const existing = getProductById(String(req.params.id));
+      const existing = await getProductById(String(req.params.id));
       if (!existing) {
         res.status(404).json({ error: "Không tìm thấy sản phẩm." });
         return;
@@ -766,7 +892,7 @@ export async function createAppServer() {
       }
       existing.updatedAt = new Date().toISOString();
 
-      upsertProduct(existing);
+      await upsertProduct(existing);
       const shouldReAnalyze =
         Boolean(files.productImage?.[0]) ||
         (isWearableFashionProduct(existing) && !existing.wearableGarmentPromptEn);
@@ -783,13 +909,13 @@ export async function createAppServer() {
     }
   });
 
-  app.delete("/api/products/:id", (req, res) => {
-    deleteProduct(req.params.id);
+  app.delete("/api/products/:id", async (req, res) => {
+    await deleteProduct(req.params.id);
     res.json({ ok: true });
   });
 
   // 6. Hệ thống Giọng đọc tiếng Việt & Nghe thử trực tiếp (Mục VII)
-  app.post("/api/tts/normalize", (req, res) => {
+  app.post("/api/tts/normalize", async (req, res) => {
     const normalized = normalizeVietnameseForTts(String(req.body.text || ""), {
       brandName: req.body.brandName,
       brandPronunciation: req.body.brandPronunciation,
@@ -800,7 +926,7 @@ export async function createAppServer() {
 
   app.get("/api/vieneu/voices", async (_req, res) => {
     try {
-      const voices = await fetchVieneuVoiceCatalog(getServerConfig().vieneuApiKey);
+      const voices = await fetchVieneuVoiceCatalog((await getServerConfig()).vieneuApiKey);
       res.json({ voices });
     } catch (err) {
       res.status(502).json({
@@ -825,7 +951,7 @@ export async function createAppServer() {
         volume: Number(req.body.volume) || 100,
         pauseStyle: req.body.pauseStyle || "tu-nhien",
         adDeliveryStyle: req.body.adDeliveryStyle || "ban-hang",
-        ttsProvider: (req.body.ttsProvider as TtsProviderId) || getServerConfig().defaultTtsProvider,
+        ttsProvider: (req.body.ttsProvider as TtsProviderId) || (await getServerConfig()).defaultTtsProvider,
       };
       const voiceObj =
         VIETNAMESE_VOICES.find((v) => v.id === settings.voiceId) || VIETNAMESE_VOICES[0];
@@ -852,15 +978,15 @@ export async function createAppServer() {
   });
 
   // 7. AI Viết kịch bản quảng cáo tiếng Việt & Chia cảnh (Mục VIII)
-  app.post("/api/ai/draft-script", (req, res) => {
-    const product = getProductById(req.body.productId);
+  app.post("/api/ai/draft-script", async (req, res) => {
+    const product = await getProductById(req.body.productId);
     if (!product) {
       res.status(400).json({ error: "Vui lòng chọn sản phẩm trước khi lập kịch bản." });
       return;
     }
     const template = VIDEO_TEMPLATES.find((t) => t.id === req.body.templateId) || null;
-    const character = getCharacterById(req.body.characterId);
-    const outfit = getOutfitById(req.body.outfitId);
+    const character = await getCharacterById(req.body.characterId);
+    const outfit = await getOutfitById(req.body.outfitId);
 
     const plan = buildFactGroundedDraftPlan({
       product,
@@ -884,14 +1010,14 @@ export async function createAppServer() {
 
   app.post("/api/ai/generate-script", async (req, res) => {
     try {
-      const product = getProductById(req.body.productId);
+      const product = await getProductById(req.body.productId);
       if (!product) {
         res.status(400).json({ error: "Vui lòng chọn sản phẩm trước khi yêu cầu AI viết kịch bản." });
         return;
       }
       const template = VIDEO_TEMPLATES.find((t) => t.id === req.body.templateId) || null;
-      const character = getCharacterById(req.body.characterId);
-      const outfit = getOutfitById(req.body.outfitId);
+      const character = await getCharacterById(req.body.characterId);
+      const outfit = await getOutfitById(req.body.outfitId);
 
       const plan = await generateAdScriptAndScenesWithAI({
         product,
@@ -921,10 +1047,10 @@ export async function createAppServer() {
   });
 
   // 8. Quy trình Tạo Video Tự Động 12 Bước (Mục XI) & Tạo Video Nhanh 6 Bước (Mục XIV)
-  app.post("/api/projects", (req, res) => {
+  app.post("/api/projects", async (req, res) => {
     try {
-      const cfg = getServerConfig();
-      const product = getProductById(req.body.productId);
+      const cfg = await getServerConfig();
+      const product = await getProductById(req.body.productId);
       if (!product) {
         res.status(400).json({ error: "Vui lòng chọn hoặc tải ảnh sản phẩm trước khi tạo video." });
         return;
@@ -946,11 +1072,11 @@ export async function createAppServer() {
             ) || requestedTemplate
           : requestedTemplate;
       const character =
-        getCharacterById(req.body.characterId) || listCharacters()[0] || null;
+        (await getCharacterById(req.body.characterId)) || (await listCharacters())[0] || null;
       // Nếu là sản phẩm Thời trang: người mẫu BẮT BUỘC mặc trực tiếp sản phẩm -> tuyệt đối không gán trang phục rời (như tạp dề)
       const outfit = isFashion
         ? null
-        : getOutfitById(req.body.outfitId) || listOutfits()[0] || null;
+        : (await getOutfitById(req.body.outfitId)) || (await listOutfits())[0] || null;
       const durationSec = (Number(req.body.durationSec) as VideoDurationOption) || 15;
       const scriptStyle =
         (req.body.scriptStyle as AdScriptStyleId) || template.suggestedScriptStyle;
@@ -989,7 +1115,7 @@ export async function createAppServer() {
           : fallbackPlan.scenes;
 
       const selectedLogoId = String(req.body.logoId ?? product.logoId ?? "").trim();
-      const logoObj = selectedLogoId ? getLogoById(selectedLogoId) : null;
+      const logoObj = selectedLogoId ? await getLogoById(selectedLogoId) : null;
 
       const now = new Date().toISOString();
       const project: VideoProject = {
@@ -1073,8 +1199,8 @@ export async function createAppServer() {
         updatedAt: now,
       };
 
-      upsertProject(project);
-      const queued = jobQueueManager.enqueueFullProject(project.id);
+      await upsertProject(project);
+      const queued = await jobQueueManager.enqueueFullProject(project.id);
       res.json({ project: queued });
     } catch (err) {
       res.status(500).json({
@@ -1091,7 +1217,7 @@ export async function createAppServer() {
 
   app.post("/api/projects/quick", quickUpload, async (req, res) => {
     try {
-      const cfg = getServerConfig();
+      const cfg = await getServerConfig();
       const files = (req.files || {}) as Record<string, Express.Multer.File[]>;
 
       let logoId = String(req.body.logoId || "").trim();
@@ -1108,7 +1234,7 @@ export async function createAppServer() {
       }
 
       let product: ProductItem | null = req.body.productId
-        ? getProductById(String(req.body.productId))
+        ? await getProductById(String(req.body.productId))
         : null;
 
       const uploadedFreshProductInQuick = Boolean(files.productImage?.[0]);
@@ -1119,7 +1245,7 @@ export async function createAppServer() {
           "quick_prod"
         );
         const now = new Date().toISOString();
-        const draftProd = upsertProduct({
+        const draftProd = await upsertProduct({
           id: `prod-quick-${uuidv4().slice(0, 8)}`,
           name: String(req.body.productName || "Sản phẩm quảng cáo mới").trim(),
           brandName: String(req.body.brandName || cfg.defaultBrandName).trim(),
@@ -1162,7 +1288,7 @@ export async function createAppServer() {
 
       if (logoId && !product.logoId) {
         product.logoId = logoId;
-        upsertProduct(product);
+        await upsertProduct(product);
       }
 
       const isFashion = isWearableFashionProduct(product);
@@ -1187,7 +1313,7 @@ export async function createAppServer() {
         : requestedQuickTpl;
 
       // AI tự động chọn nhân vật phù hợp giới tính sản phẩm & nếu là Thời trang thì người mẫu mặc trực tiếp sản phẩm!
-      const chars = listCharacters();
+      const chars = await listCharacters();
       const targetGender = product.suggestedGender;
       const genderMatchedChars =
         targetGender === "nam" || targetGender === "nu"
@@ -1200,7 +1326,7 @@ export async function createAppServer() {
         chars[0] ||
         null;
 
-      const outfits = listOutfits();
+      const outfits = await listOutfits();
       const autoOutfit = isFashion
         ? null
         : template.group === "nha-hang-dich-vu"
@@ -1232,7 +1358,7 @@ export async function createAppServer() {
       });
 
       const finalLogoObj = (logoId || product.logoId)
-        ? getLogoById(logoId || product.logoId)
+        ? await getLogoById(logoId || product.logoId)
         : null;
 
       const now = new Date().toISOString();
@@ -1309,8 +1435,8 @@ export async function createAppServer() {
         updatedAt: now,
       };
 
-      upsertProject(project);
-      const queued = jobQueueManager.enqueueFullProject(project.id);
+      await upsertProject(project);
+      const queued = await jobQueueManager.enqueueFullProject(project.id);
       res.json({ project: queued, product });
     } catch (err) {
       res.status(500).json({
@@ -1319,15 +1445,15 @@ export async function createAppServer() {
     }
   });
 
-  app.get("/api/projects", (_req, res) => {
+  app.get("/api/projects", async (_req, res) => {
     res.json({
-      projects: listProjects(),
+      projects: await listProjects(),
       queue: jobQueueManager.getQueueSnapshot(),
     });
   });
 
-  app.get("/api/projects/:id", (req, res) => {
-    const project = getProjectById(req.params.id);
+  app.get("/api/projects/:id", async (req, res) => {
+    const project = await getProjectById(req.params.id);
     if (!project) {
       res.status(404).json({ error: "Không tìm thấy dự án." });
       return;
@@ -1335,30 +1461,30 @@ export async function createAppServer() {
     res.json({ project });
   });
 
-  app.post("/api/projects/:id/retry", (req, res) => {
+  app.post("/api/projects/:id/retry", async (req, res) => {
     try {
       const projectId = String(req.params.id);
-      const existing = getProjectById(projectId);
+      const existing = await getProjectById(projectId);
       if (
         existing &&
         (req.body?.videoProvider === "kling" ||
           req.body?.videoProvider === "gemini-omni")
       ) {
         existing.videoProvider = req.body.videoProvider as VideoProviderId;
-        upsertProject(existing);
+        await upsertProject(existing);
       }
       if (
         existing &&
         (existing.status === "hoan-thanh" || req.body?.forceRegenerate === true)
       ) {
-        const product = getProductById(existing.productId);
+        const product = await getProductById(existing.productId);
         const isFashion = isWearableFashionProduct(product);
         if (isFashion) {
           existing.outfitId = "";
           existing.performanceStyle = "trinh-dien-thoi-trang";
         }
-        const character = getCharacterById(existing.characterId);
-        const outfit = isFashion ? null : getOutfitById(existing.outfitId);
+        const character = await getCharacterById(existing.characterId);
+        const outfit = isFashion ? null : await getOutfitById(existing.outfitId);
         const syncMode: VoiceSyncMode =
           existing.voiceSettings.syncMode || "thuyet-minh-tvc";
 
@@ -1387,10 +1513,10 @@ export async function createAppServer() {
         }
         existing.voiceAudioPath = "";
         existing.voiceAudioUrl = "";
-        upsertProject(existing);
+        await upsertProject(existing);
       }
 
-      const queued = jobQueueManager.enqueueFullProject(projectId);
+      const queued = await jobQueueManager.enqueueFullProject(projectId);
       res.json({ project: queued });
     } catch (err) {
       res.status(400).json({
@@ -1399,9 +1525,9 @@ export async function createAppServer() {
     }
   });
 
-  app.post("/api/projects/:id/scenes/:sceneId/regenerate", (req, res) => {
+  app.post("/api/projects/:id/scenes/:sceneId/regenerate", async (req, res) => {
     try {
-      const project = getProjectById(String(req.params.id));
+      const project = await getProjectById(String(req.params.id));
       if (!project) {
         res.status(404).json({ error: "Không tìm thấy dự án." });
         return;
@@ -1420,15 +1546,15 @@ export async function createAppServer() {
       if (req.body.cameraAngle) sc.cameraAngle = req.body.cameraAngle;
       if (req.body.visualEffect) sc.visualEffect = req.body.visualEffect;
 
-      const product = getProductById(project.productId);
+      const product = await getProductById(project.productId);
       if (product) {
         const isFashion = isWearableFashionProduct(product);
         sc.aiVideoPrompt = buildSceneVideoPrompt({
           sceneVisualVi: sc.visualDescriptionVi,
           sceneActionEn: "",
           narrationText: sc.narrationText,
-          character: getCharacterById(project.characterId),
-          outfit: isFashion ? null : getOutfitById(project.outfitId),
+          character: await getCharacterById(project.characterId),
+          outfit: isFashion ? null : await getOutfitById(project.outfitId),
           product,
           expression: project.characterExpression,
           performanceStyle: isFashion
@@ -1439,9 +1565,9 @@ export async function createAppServer() {
           syncMode: project.voiceSettings.syncMode || "thuyet-minh-tvc",
         });
       }
-      upsertProject(project);
+      await upsertProject(project);
 
-      const queued = jobQueueManager.enqueueSingleScene(project.id, sc.id);
+      const queued = await jobQueueManager.enqueueSingleScene(project.id, sc.id);
       res.json({ project: queued });
     } catch (err) {
       res.status(400).json({
@@ -1451,9 +1577,9 @@ export async function createAppServer() {
   });
 
   // 9. Trình Biên Tập Video Hậu Kỳ (Mục XIII)
-  app.put("/api/projects/:id/editor", (req, res) => {
+  app.put("/api/projects/:id/editor", async (req, res) => {
     try {
-      const project = getProjectById(req.params.id);
+      const project = await getProjectById(req.params.id);
       if (!project) {
         res.status(404).json({ error: "Không tìm thấy dự án video." });
         return;
@@ -1483,11 +1609,11 @@ export async function createAppServer() {
         }
       }
       if (syncModeChanged || req.body.scenes) {
-        const product = getProductById(project.productId);
+        const product = await getProductById(project.productId);
         if (product) {
           const isFashion = isWearableFashionProduct(product);
-          const character = getCharacterById(project.characterId);
-          const outfit = isFashion ? null : getOutfitById(project.outfitId);
+          const character = await getCharacterById(project.characterId);
+          const outfit = isFashion ? null : await getOutfitById(project.outfitId);
           const syncMode: VoiceSyncMode =
             project.voiceSettings.syncMode || "thuyet-minh-tvc";
           for (const sc of project.scenes) {
@@ -1551,14 +1677,14 @@ export async function createAppServer() {
         project.videoProvider = req.body.videoProvider as VideoProviderId;
       }
 
-      upsertProject(project);
+      await upsertProject(project);
 
       if (req.body.recomposeNow) {
         const hasRenderedClips = project.scenes.some(
           (s) => s.videoClipPath && fs.existsSync(s.videoClipPath)
         );
         if (hasRenderedClips) {
-          const queued = jobQueueManager.enqueueRecompose(
+          const queued = await jobQueueManager.enqueueRecompose(
             project.id,
             Boolean(req.body.regenerateVoice || voiceChanged)
           );
@@ -1591,19 +1717,19 @@ export async function createAppServer() {
     }
   });
 
-  app.delete("/api/projects/:id", (req, res) => {
-    deleteProject(req.params.id);
+  app.delete("/api/projects/:id", async (req, res) => {
+    await deleteProject(req.params.id);
     res.json({ ok: true });
   });
 
   // 11. Cài đặt Tài khoản & Bảo mật Khóa API ở Máy chủ (Mục XV)
-  app.get("/api/settings", (_req, res) => {
-    res.json({ settings: buildPublicSettings() });
+  app.get("/api/settings", async (_req, res) => {
+    res.json({ settings: await buildPublicSettings() });
   });
 
-  app.put("/api/settings", (req, res) => {
+  app.put("/api/settings", async (req, res) => {
     try {
-      const currentCfg = getServerConfig();
+      const currentCfg = await getServerConfig();
       const patch: Record<string, unknown> = {};
       const editableFields = [
         "businessName",
@@ -1650,8 +1776,8 @@ export async function createAppServer() {
         patch.defaultVideoProvider = "kling";
       }
 
-      saveServerConfig(patch);
-      res.json({ settings: buildPublicSettings() });
+      await saveServerConfig(patch);
+      res.json({ settings: await buildPublicSettings() });
     } catch (err) {
       res.status(500).json({
         error:
@@ -1668,7 +1794,7 @@ export async function createAppServer() {
       const isNewPastedKey = Boolean(freshKey && !freshKey.includes("••••"));
       const candidateKey = isNewPastedKey
         ? freshKey
-        : getServerConfig().geminiApiKey;
+        : (await getServerConfig()).geminiApiKey;
 
       if (!candidateKey) {
         res.status(400).json({
@@ -1688,12 +1814,12 @@ export async function createAppServer() {
       });
 
       if (isNewPastedKey) {
-        saveServerConfig({ geminiApiKey: candidateKey });
+        await saveServerConfig({ geminiApiKey: candidateKey });
       }
 
       res.json({
         ok: true,
-        settings: buildPublicSettings(),
+        settings: await buildPublicSettings(),
         message: `Kết nối & lưu khóa Google Gemini AI thành công! Phản hồi máy chủ: "${(
           ping.output_text || "Sẵn sàng"
         ).trim()}"`,
@@ -1714,15 +1840,15 @@ export async function createAppServer() {
       const isNewPastedKey = Boolean(freshKey && !freshKey.includes("••••"));
       const candidateKey = isNewPastedKey
         ? freshKey
-        : getServerConfig().vieneuApiKey;
+        : (await getServerConfig()).vieneuApiKey;
 
       const result = await verifyVieneuApiKey(candidateKey);
       if (isNewPastedKey && result.ok) {
-        saveServerConfig({ vieneuApiKey: candidateKey });
+        await saveServerConfig({ vieneuApiKey: candidateKey });
       }
       res.json({
         ...result,
-        settings: buildPublicSettings(),
+        settings: await buildPublicSettings(),
         message: isNewPastedKey
           ? `${result.message} (Đã tự động lưu khóa lên máy chủ!)`
           : result.message,
@@ -1742,15 +1868,15 @@ export async function createAppServer() {
       const isNewPastedKey = Boolean(freshKey && !freshKey.includes("••••"));
       const candidateKey = isNewPastedKey
         ? freshKey
-        : getServerConfig().klingApiKey;
+        : (await getServerConfig()).klingApiKey;
 
       const result = await verifyKlingSingaporeApiKey(candidateKey);
       if (isNewPastedKey && result.ok) {
-        saveServerConfig({ klingApiKey: candidateKey });
+        await saveServerConfig({ klingApiKey: candidateKey });
       }
       res.json({
         ...result,
-        settings: buildPublicSettings(),
+        settings: await buildPublicSettings(),
       });
     } catch (err) {
       res.status(400).json({
@@ -1778,12 +1904,14 @@ export async function createAppServer() {
     });
   });
 
-  // Tích hợp giao diện người dùng (Vite trong chế độ phát triển hoặc tệp tĩnh đã đóng gói)
+  // Tích hợp giao diện người dùng (Vite trong chế độ phát triển hoặc tệp tĩnh đã đóng gói; bỏ qua trên Vercel)
   let viteCloseFn: (() => Promise<void>) | null = null;
   const distClientDir = path.join(ROOT_DIR, "dist", "client");
-  if (process.env.NODE_ENV === "production" && fs.existsSync(distClientDir)) {
+  if (IS_VERCEL) {
+    // Trên Vercel, CDN phục vụ dist/client trực tiếp; chỉ API & /storage đi qua Serverless Function.
+  } else if (process.env.NODE_ENV === "production" && fs.existsSync(distClientDir)) {
     app.use(express.static(distClientDir));
-    app.get("/{*splat}", (_req, res) => {
+    app.get("/{*splat}", async (_req, res) => {
       res.sendFile(path.join(distClientDir, "index.html"));
     });
   } else {
@@ -1820,12 +1948,13 @@ if (isEntrypoint) {
         console.log(`========================================================\n`);
 
         // Tự động chạy tiếp các dự án vừa bị gián đoạn (chỉ khi máy chủ thật khởi động, có giới hạn số lần & cửa sổ thời gian)
-        const resumeResult = jobQueueManager.autoResumeRecoveredProjects();
-        if (resumeResult.resumed.length > 0 || resumeResult.skipped.length > 0) {
-          console.log(
-            `[Hàng đợi] Tự chạy tiếp ${resumeResult.resumed.length} dự án; bỏ qua ${resumeResult.skipped.length} dự án (vượt giới hạn, quá hạn hoặc tắt QUEUE_AUTO_RESUME_ON_RESTART).`
-          );
-        }
+        void jobQueueManager.autoResumeRecoveredProjects().then((resumeResult) => {
+          if (resumeResult.resumed.length > 0 || resumeResult.skipped.length > 0) {
+            console.log(
+              `[Hàng đợi] Tự chạy tiếp ${resumeResult.resumed.length} dự án; bỏ qua ${resumeResult.skipped.length} dự án (vượt giới hạn, quá hạn hoặc tắt QUEUE_AUTO_RESUME_ON_RESTART).`
+            );
+          }
+        });
       });
 
       let shuttingDown = false;
@@ -1837,8 +1966,7 @@ if (isEntrypoint) {
 
         const forceExitTimer = setTimeout(() => {
           console.error("[Shutdown] Quá thời gian chờ đóng kết nối, thoát cưỡng bức.");
-          closeDatabase();
-          process.exit(1);
+          void closeDatabase().finally(() => process.exit(1));
         }, 12_000);
         forceExitTimer.unref();
 
@@ -1850,9 +1978,9 @@ if (isEntrypoint) {
           } catch {
             // ignore vite close errors
           }
-          closeDatabase();
+          await closeDatabase();
           clearTimeout(forceExitTimer);
-          console.log("[Shutdown] Đã đóng HTTP server và SQLite an toàn.");
+          console.log("[Shutdown] Đã đóng HTTP server và cơ sở dữ liệu an toàn.");
           process.exit(0);
         });
       };

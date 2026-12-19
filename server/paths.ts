@@ -1,8 +1,20 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
+export const IS_VERCEL = process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
 export const ROOT_DIR = path.resolve(import.meta.dirname, "..");
-export const STORAGE_DIR = path.join(ROOT_DIR, "storage");
+
+/**
+ * Trên Vercel Serverless, thư mục ứng dụng (/var/task) chỉ đọc (read-only),
+ * nên STORAGE_DIR bắt buộc trỏ về /tmp để lưu tệp trung gian khi chạy FFmpeg/sharp.
+ * Dữ liệu bền vững được lưu qua Turso/libSQL và Vercel Blob (server/storageAdapter.ts).
+ */
+export const STORAGE_DIR = process.env.STORAGE_DIR?.trim()
+  ? path.resolve(process.env.STORAGE_DIR.trim())
+  : IS_VERCEL
+    ? path.join(os.tmpdir(), "adv-storage")
+    : path.join(ROOT_DIR, "storage");
 
 export const DIRS = {
   db: path.join(STORAGE_DIR, "db"),

@@ -76,10 +76,10 @@ async function runVerification() {
   assert.equal(VISUAL_EFFECTS.length, 8, "Phải có đủ 8 hiệu ứng hình ảnh");
   assert.equal(EXPORT_PLATFORMS.length, 7, "Phải có đủ 7 cấu hình xuất đa nền tảng");
 
-  assert.ok(listCharacters().length >= 10, "Kho nhân vật mẫu đã khởi tạo");
-  assert.ok(listOutfits().length >= 10, "Kho trang phục mẫu đã khởi tạo");
-  assert.ok(listLogos().length >= 2, "Kho logo gốc mẫu đã khởi tạo");
-  assert.ok(listProducts().length >= 3, "Kho sản phẩm mẫu đã khởi tạo");
+  assert.ok((await listCharacters()).length >= 10, "Kho nhân vật mẫu đã khởi tạo");
+  assert.ok((await listOutfits()).length >= 10, "Kho trang phục mẫu đã khởi tạo");
+  assert.ok((await listLogos()).length >= 2, "Kho logo gốc mẫu đã khởi tạo");
+  assert.ok((await listProducts()).length >= 3, "Kho sản phẩm mẫu đã khởi tạo");
 
   assert.equal(
     KLING_SINGAPORE_BASE_URL,
@@ -127,13 +127,13 @@ async function runVerification() {
   const fashionRec = heuristicRecognizeProduct("Áo tắm dây buộc phối ren");
   assert.equal(fashionRec.industryGroup, "thoi-trang");
   assert.equal(fashionRec.isWearableFashion, true);
-  const aoDaiSeed = listProducts().find((p) => p.industryGroup === "thoi-trang");
+  const aoDaiSeed = (await listProducts()).find((p) => p.industryGroup === "thoi-trang");
   assert.ok(aoDaiSeed && isWearableFashionProduct(aoDaiSeed));
   const fashionPrompt = buildSceneVideoPrompt({
     sceneVisualVi: "Người mẫu trình diễn trang phục",
     sceneActionEn: "Fashion lookbook shot",
-    character: listCharacters()[0],
-    outfit: listOutfits()[0],
+    character: (await listCharacters())[0],
+    outfit: (await listOutfits())[0],
     product: aoDaiSeed!,
     expression: "tu-tin-rang-ro",
     performanceStyle: "trinh-dien-thoi-trang",
@@ -255,28 +255,28 @@ async function runVerification() {
     createdAt: now,
     updatedAt: now,
   };
-  deleteProject(testPrjId);
-  const currentCfg = getServerConfig();
+  await deleteProject(testPrjId);
+  const currentCfg = await getServerConfig();
   if (!currentCfg.klingApiKey) {
     dummyProject.videoProvider = "kling";
-    upsertProject(dummyProject);
-    const afterQueue = jobQueueManager.enqueueFullProject(testPrjId);
+    await upsertProject(dummyProject);
+    const afterQueue = await jobQueueManager.enqueueFullProject(testPrjId);
     assert.equal(
       afterQueue.status,
       "tam-dung-chua-ket-noi-api",
       "Khi nhà cung cấp video được chọn chưa kết nối khóa API phải báo rõ trạng thái chưa khả dụng"
     );
-    deleteProject(testPrjId);
+    await deleteProject(testPrjId);
   } else if (!currentCfg.geminiApiKey) {
     dummyProject.videoProvider = "gemini-omni";
-    upsertProject(dummyProject);
-    const afterQueue = jobQueueManager.enqueueFullProject(testPrjId);
+    await upsertProject(dummyProject);
+    const afterQueue = await jobQueueManager.enqueueFullProject(testPrjId);
     assert.equal(
       afterQueue.status,
       "tam-dung-chua-ket-noi-api",
       "Khi chưa kết nối API phải báo rõ trạng thái chưa khả dụng, không giả lập hoàn thành"
     );
-    deleteProject(testPrjId);
+    await deleteProject(testPrjId);
   }
 
   console.log("4. Kiểm thử thực tế bộ dựng phim FFmpeg 2 giai đoạn + Kiểm định logo nhiều khung hình...");
@@ -433,7 +433,7 @@ async function runVerification() {
     // 5. Kiểm thử Cổng Chặn Xuất Video khi Logo bị thiếu/biến dạng (Mục VI Yêu cầu #9)
     console.log("5. Kiểm thử cơ chế tự động CHẶN XUẤT VIDEO khi phát hiện Logo bị biến dạng...");
     fs.copyFileSync(rawNoLogo.rawVideoPath, badTamperedMp4);
-    const logo = getLogoById("logo-phuc-an")!;
+    const logo = (await getLogoById("logo-phuc-an"))!;
     const placement = computeLockedLogoPlacement(
       logo,
       {
