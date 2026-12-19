@@ -28,7 +28,7 @@
     "sharp": "^0.34.1",
     "tsx": "^4.19.4",
     "uuid": "^11.1.0",
-    "zod": "^3.25.0"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.7",
