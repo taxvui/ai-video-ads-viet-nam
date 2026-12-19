@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Bộ kiểm thử tự bỏ qua (SKIPPED, không tính PASS) các bước gọi API AI thật khi không có khóa.
+      NODE_ENV: test
+      QUEUE_AUTO_RESUME_ON_RESTART: "false"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 (node:sqlite ổn định)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install Vietnamese fonts (phụ đề / banner)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core
+
+      - name: npm ci
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Integrity tests (FFmpeg pipeline + logo gate)
+        run: npm run test:integrity
+
+      - name: Security tests
+        run: npm run test:security
+
+      - name: Logo multi-frame & queue tests
+        run: npm run test:logo-queue
+
+      - name: Production integration tests (startup, security, video 9:16/16:9/1:1)
+        run: npm run test:integration
+
+      - name: Dependency audit (báo cáo, không chặn build)
+        run: npm audit --audit-level=high || true

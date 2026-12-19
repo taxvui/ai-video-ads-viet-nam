@@ -164,6 +164,13 @@ async function runProductionIntegrationTests() {
     // ------------------------------------------------------------------
     console.log("2. Kiểm tra tự động giải mã khóa API trực tiếp từ server/db.ts (không cần gọi createAppServer trước)...");
     const standaloneCfg = getServerConfig();
+    const hasLiveKeys = Boolean(
+      standaloneCfg.geminiApiKey && standaloneCfg.vieneuApiKey && standaloneCfg.klingApiKey
+    );
+    if (!hasLiveKeys && process.env.REQUIRE_LIVE_API === "1") {
+      throw new Error("REQUIRE_LIVE_API=1 nhưng chưa cấu hình đủ khóa Gemini, VieNeu, Kling.");
+    }
+    if (hasLiveKeys) {
     assert.ok(
       standaloneCfg.geminiApiKey && !standaloneCfg.geminiApiKey.startsWith("enc:v1:"),
       "getServerConfig() phải tự động giải mã geminiApiKey"
@@ -177,6 +184,9 @@ async function runProductionIntegrationTests() {
       "getServerConfig() phải tự động giải mã klingApiKey"
     );
     console.log("   -> Standalone DB cipher auto-decrypt: PASS");
+    } else {
+      console.log("   -> SKIPPED (môi trường không có khóa API thật, ví dụ CI) — KHÔNG tính là PASS");
+    }
 
     console.log("2b. Kiểm tra bypass xác thực, CSRF, và fail-closed từ xa...");
     const prevEnv = process.env.NODE_ENV;
@@ -464,6 +474,7 @@ async function runProductionIntegrationTests() {
     // 4. KIỂM TRA TRỰC TIẾP API AI (VieNeu, Kling, Gemini 4 tiny ping) & PROMPT DỰ ÁN THỰC TẾ
     // ------------------------------------------------------------------
     console.log("4. Kiểm tra kết nối trực tiếp VieNeu, Kling AI Singapore & Gemini 4...");
+    if (hasLiveKeys) {
     const vieneuRes = await verifyVieneuApiKey(standaloneCfg.vieneuApiKey);
     assert.equal(vieneuRes.ok, true);
     console.log(`   -> VieNeu API LIVE PASS (${vieneuRes.voiceCount} giọng v4)`);
@@ -482,6 +493,9 @@ async function runProductionIntegrationTests() {
     });
     assert.ok(Boolean(gemPing.output_text?.trim()), "Gemini 4 phải trả về văn bản");
     console.log(`   -> Gemini 4 API LIVE PASS ("${gemPing.output_text?.trim()}")`);
+    } else {
+      console.log("   -> SKIPPED live API (không có khóa thật) — KHÔNG tính là PASS");
+    }
 
     const realProjects = listProjects().filter((p) => p.id !== recProjectId);
     let checkedScenes = 0;
@@ -646,6 +660,15 @@ async function runProductionIntegrationTests() {
       assert.equal(finalRes.logoIntegrityReport.withinFrameBounds, true);
       assert.ok(finalRes.logoIntegrityReport.aspectRatioDeviationPercent <= 1.2);
       assert.ok(finalRes.logoIntegrityReport.pixelFidelityScore >= 92);
+      assert.ok((finalRes.logoIntegrityReport.sampledFrameCount ?? 0) >= 5, "Phải lấy mẫu >= 5 khung");
+      assert.ok((finalRes.logoIntegrityReport.minTransparentScore ?? 0) >= 90);
+      assert.ok((finalRes.logoIntegrityReport.maxColorShift ?? 255) <= 12);
+      assert.ok((finalRes.logoIntegrityReport.minShapeCorrelation ?? 0) >= 0.9);
+      assert.ok((finalRes.logoIntegrityReport.maxPositionOffsetPx ?? 99) <= 1);
+      assert.ok(
+        !/100%/.test(finalRes.logoIntegrityReport.message),
+        "Thông điệp kiểm định không được tuyên bố bảo toàn 100% trên video H.264"
+      );
 
       const probed = await probeMp4(finalRes.finalVideoPath);
       const vStream = probed.streams?.find((s) => s.codec_type === "video");

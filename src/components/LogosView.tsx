@@ -28,7 +28,7 @@ const STRICT_LOGO_RULES = [
   "Không thay đổi màu sắc gốc và độ trong suốt",
   "Không kéo giãn, bóp méo hoặc cắt mất chi tiết",
   "Ghép trực tiếp từ tệp gốc bằng lớp đồ họa độc lập",
-  "Khóa cứng 100% tỷ lệ chiều rộng và chiều cao",
+  "Khóa tỷ lệ chiều rộng và chiều cao (chỉ sai số làm tròn điểm ảnh)",
   "Chặn xuất video nếu kiểm định sau dựng phát hiện biến dạng",
 ];
 

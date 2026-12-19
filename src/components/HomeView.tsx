@@ -80,7 +80,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <p className="text-sm text-slate-300 leading-relaxed">
             Chỉ cần tải ảnh sản phẩm, chọn nhân vật Việt Nam, chọn mẫu quảng cáo và nhập vài dòng mô tả.
             Hệ thống AI tự động biên kịch tiếng Việt, thu âm giọng đọc <strong className="text-white">Nữ miền Bắc</strong> tự nhiên,
-            thiết lập góc quay điện ảnh và ghép <strong className="text-emerald-300">Logo gốc nguyên bản 100%</strong> lên video MP4 hoàn chỉnh.
+            thiết lập góc quay điện ảnh và ghép <strong className="text-emerald-300">Logo gốc (đúng tệp tải lên, không vẽ lại bằng AI)</strong> lên video MP4 hoàn chỉnh.
           </p>
 
           <div className="flex flex-wrap gap-2 pt-1">
@@ -165,7 +165,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <div className="text-xs font-bold text-emerald-400 uppercase tracking-wider">
             Ưu tiên tuyệt đối ({logoCount} logo đã lưu)
           </div>
-          <h3 className="text-base font-bold text-white mt-1">Bảo toàn Logo gốc 100%</h3>
+          <h3 className="text-base font-bold text-white mt-1">Bảo toàn Logo gốc & kiểm định nhiều khung hình</h3>
           <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
             Không vẽ lại bằng AI. Ghép trực tiếp từ tệp gốc bằng lớp đồ họa riêng, khóa tỷ lệ và kiểm định mã băm SHA-256 sau khi dựng.
           </p>

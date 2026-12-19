@@ -1818,6 +1818,14 @@ if (isEntrypoint) {
         console.log(`  Bảo mật: /storage allowlist • Mã hóa khóa AES-256-GCM`);
         console.log(`  Chế độ xác thực: ${isAuthRequired() ? "Single Admin (ADMIN_PASSWORD)" : "Chỉ cục bộ (Loopback) / ADMIN_API_TOKEN"}`);
         console.log(`========================================================\n`);
+
+        // Tự động chạy tiếp các dự án vừa bị gián đoạn (chỉ khi máy chủ thật khởi động, có giới hạn số lần & cửa sổ thời gian)
+        const resumeResult = jobQueueManager.autoResumeRecoveredProjects();
+        if (resumeResult.resumed.length > 0 || resumeResult.skipped.length > 0) {
+          console.log(
+            `[Hàng đợi] Tự chạy tiếp ${resumeResult.resumed.length} dự án; bỏ qua ${resumeResult.skipped.length} dự án (vượt giới hạn, quá hạn hoặc tắt QUEUE_AUTO_RESUME_ON_RESTART).`
+          );
+        }
       });
 
       let shuttingDown = false;

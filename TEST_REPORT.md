@@ -1,86 +1,82 @@
-# BÁO CÁO KIỂM THỬ TOÀN DIỆN – TEST REPORT
-## Dự án: AI VIDEO ADS VIỆT NAM
+# BÁO CÁO KIỂM THỬ – TEST REPORT
+## Dự án: AI VIDEO ADS VIỆT NAM — Vòng Production Fix cuối
 
-**Ngày cập nhật:** 2026-12-19T04:10Z  
-**Môi trường thực thi:** Windows / PowerShell 5.1 / Node.js `v26.15.0` / npm `11.21.3` / SQLite WAL  
-**Nguyên tắc:** Chỉ ghi nhận **PASS** cho các bài kiểm thử đã thực sự chạy và đạt `exit code 0`. Phân biệt rõ kiểm thử pipeline FFmpeg thật với kiểm thử sinh video AI trả phí.
+**Thời điểm chạy:** 2026-12-19T04:32–04:34Z  
+**Môi trường:** Windows / PowerShell 5.1 / Node.js `v26.15.0` / npm `11.21.3` / SQLite WAL  
+**Mốc mã nguồn:** `origin/main` = `5988bb0` + các thay đổi cục bộ của vòng này (chưa commit, chưa push).  
+**Nguyên tắc:** Chỉ ghi PASS cho bước đã chạy và trả `exit 0`. Bước gọi API thật được bắt buộc chạy bằng `REQUIRE_LIVE_API=1` (không được tự bỏ qua).
 
 ---
 
-## 1. Bảng kết quả thực thi lệnh & bộ kiểm thử tự động
+## 1. Kết quả chạy tuần tự (một lệnh, dừng ngay khi có lỗi)
 
-| Lệnh / Hạng mục | Kết quả | Bằng chứng đo thực tế |
+| Bước | Kết quả | Bằng chứng |
 |---|---|---|
-| `npm ci` | **PASS** | Exit `0`, `added 230 packages, and audited 237 packages in 23s`. *(Kèm 2 cảnh báo `npm audit` mức `high` — xem mục 4.)* |
-| `npm run typecheck` (`tsc --noEmit`) | **PASS** | Exit `0`, 0 lỗi TypeScript trên `src`, `server`, `shared`, `vite.config.ts`. |
-| `npm run build` (`vite build`) | **PASS** | Exit `0`, `1.646` modules, `dist/client/assets/index-CqkrrS6q.css` (`68.87 kB`), `index-LhmVulFQ.js` (`482.28 kB`), `3.38s`. |
-| `npm run test:integrity` (`server/tests/verifySystem.ts`) | **PASS** | Exit `0`. `10/10` giọng VieNeu v4 khớp `707` giọng trực tuyến tại `api.vieneu.io`; chuẩn hóa phát âm VN; nhận dạng thời trang; chuẩn hóa Risk Control Kling; không giả lập khi thiếu API; FFmpeg 2 giai đoạn + kiểm định Logo 3 khung hình đạt **`97.04%`**; tự động **chặn & xóa** MP4 bị biến dạng logo. |
-| `npm run test:security` (`server/tests/securityAndApi.test.ts`) | **PASS** | Exit `0`. AES-256-GCM roundtrip/idempotent, `scrypt` password hash, `redactSecrets`, allowlist `/storage` & path traversal, magic bytes + SVG sanitizer, tách ngôn ngữ VI/EN + giữ `MOUTH RULE:`/`NO LOGOS:`, SQLite integrity, HTTP `401`/`403`/cookie `HttpOnly; SameSite=Lax`, chặn HTML giả danh PNG. |
-| `npm run test:integration` (`server/tests/productionIntegration.test.ts`) | **PASS** | Exit `0` (chi tiết từng phần tại mục 2 & 3 bên dưới). |
+| `npm ci` | **PASS** (`EXIT_0`) | `added 230 packages, audited 237 packages in 19s`. `package-lock.json` không thay đổi sau `npm ci` → lockfile đồng bộ với `package.json`. |
+| `npm run typecheck` | **PASS** (`EXIT_0`) | `tsc --noEmit`, 0 lỗi. |
+| `npm run build` | **PASS** (`EXIT_0`) | 1.646 modules, `index-xzxNwn-r.js` 482.40 kB, 2.52s. |
+| `npm run test:integrity` | **PASS** (`EXIT_0`) | 10/10 giọng VieNeu khớp 707 giọng trực tuyến; pipeline FFmpeg 2 giai đoạn; logo đạt 97.04%; MP4 có logo bị biến dạng bị chặn & xóa. |
+| `npm run test:security` | **PASS** (`EXIT_0`) | AES-256-GCM, scrypt, path traversal, allowlist `/storage`, magic bytes, khử độc SVG, tách VI/EN, SQLite integrity, HTTP 401/403, cookie HttpOnly. |
+| `npm run test:logo-queue` *(mới)* | **PASS** (`EXIT_0`) | Xem mục 2 và 3. |
+| `npm run test:integration` | **PASS** (`EXIT_0`) | Khởi động production thật, bảo mật, live API, video 9:16/16:9/1:1 (mục 4). |
 
 ---
 
-## 2. Kết quả kiểm thử chuyên sâu theo 7 nhóm nhiệm vụ
+## 2. Kiểm định logo nhiều khung hình (`server/tests/logoAndQueue.test.ts`)
 
-### 2.1. `package.json` & Khởi động Production thực tế
-- **`cross-env` đã gỡ bỏ:** `"start": "node server/scripts/startProd.mjs"`, `tsx` nằm trong `dependencies` (`^4.19.4`). → **PASS**
-- **Khởi động Production (`startProd.mjs`, `PORT=3997`, `NODE_ENV=production`, `ADMIN_PASSWORD=...`):**
-  - `GET /api/health` → `200`, `status="ok"`, `nodeEnv="production"`, `authRequired=true`, `db.ok=true`.
-  - `GET /` → `200` phục vụ `dist/client/index.html`.
-  - `GET /storage/db/ai_video_ads_vn.sqlite` → `403`.
-  - Gửi `SIGTERM` → dừng an toàn, không treo tiến trình. → **PASS**
-- **Cài đặt sạch trên môi trường Linux / Docker:** **NOT TESTED** *(máy hiện tại là Windows, không cài Docker và không có bản phân phối WSL Linux)*.
+Nền video động & nhiều chi tiết (`testsrc2`, 720×1280, 4s), logo PNG RGBA 400×160. Hệ thống lấy **5 khung đại diện** (đầu, 25%, giữa, 75%, cuối).
 
-### 2.2. Kiểm toán bảo mật & Sửa lỗi phát hiện mới
-- **Tự động nạp cipher AES-256-GCM trong `server/db.ts`:** Đã sửa dứt điểm lỗi `PARTIAL` ở lượt audit trước — standalone CLI script gọi `getServerConfig()` không cần qua `createAppServer()` vẫn tự giải mã `enc:v1:...` chính xác. → **PASS**
-- **Phát hiện & vá ngay trong lượt kiểm thử này (`//api/settings`):** Trước khi vá, `GET //api/settings` đi qua SPA fallback trả `200 text/html` (không lộ JSON nhưng gây lệch chuẩn hóa URL trước reverse proxy). Đã bổ sung middleware chặn `req.url.startsWith("//")` trả **`400`** ngay đầu pipeline trong `server/index.ts`. → **PASS** (đã xác nhận lại qua `test:integration` + `test:security`).
-- **Auth bypass & CSRF:**
-  - `/api/settings`, `/API/settings`, `//api/settings`, `/api/settings/`, `/api/health/../settings`, `/api/bootstrap`, `/api/projects` khi chưa đăng nhập → không đường dẫn nào trả `200`. → **PASS**
-  - Cookie giả mạo, Bearer token giả mạo → `401`. → **PASS**
-  - `PUT /api/settings` có cookie hợp lệ nhưng `Origin: https://evil.example` hoặc `Origin: null` → `403`. → **PASS**
-  - `NODE_ENV=production` không có `ADMIN_PASSWORD` + `TRUST_PROXY=1` + `X-Forwarded-For: 203.0.113.10` → fail-closed **`403`**. → **PASS**
-- **Không lộ secrets:** Quét phản hồi `/api/health`, `/api/bootstrap`, `/api/settings` không chứa plaintext key của Gemini/VieNeu/Kling. → **PASS**
+**Phân biệt hai loại kiểm tra:**
+- **Tệp nguồn:** SHA-256 phải khớp tuyệt đối từng byte → **PASS**.
+- **Logo trên video:** video nén H.264 YUV420p (lossy) nên đánh giá theo dung sai, **không tuyên bố bảo toàn pixel 100%**.
 
-### 2.3. Phục hồi Queue sau restart
-- Tạo dự án tạm `prj-int-recovery-test` ở trạng thái `dang-tao-canh-video` (`Cảnh 1: hoan-thanh` có file clip thật, `Cảnh 2: dang-tao`), gọi `jobQueueManager.recoverStalledProjectsOnStartup()`:
-  - Dự án chuyển sang `loi` kèm thông điệp hướng dẫn thử lại.
-  - `Cảnh 1` **giữ nguyên `hoan-thanh`** và đường dẫn clip gốc không mất.
-  - `Cảnh 2` chuyển về `cho-xu-ly` sẵn sàng retry.
-  - Hàm `isProjectQueuedOrActive` và guard chặn enqueue trùng hoạt động đúng; dự án tạm đã dọn sạch sau kiểm thử. → **PASS**
+| Ca kiểm thử | Kỳ vọng | Kết quả thực đo |
+|---|---|---|
+| Ghép đúng tệp gốc, đúng vị trí | Đạt | **PASS** — 5 khung, độ trung thực thấp nhất 97.37% (TB 97.38%), vùng trong suốt 99.13%, lệch màu 3.3/255, tương quan hình dạng 0.9939, lệch vị trí ±0px, lệch tỷ lệ 0.465% |
+| Lệch vị trí 6px | Chặn | **BỊ CHẶN ĐÚNG** — trung thực 78.61%, vị trí ±3px (giới hạn dò), hình dạng 0.2644 |
+| Đổi màu (xoay sắc độ 120°) | Chặn | **BỊ CHẶN ĐÚNG** — lệch màu 186.6/255 (hình dạng vẫn 0.9872, chứng tỏ chỉ số màu bắt được lỗi mà chỉ số hình dạng không bắt) |
+| Mất vùng trong suốt (phủ nền trắng) | Chặn | **BỊ CHẶN ĐÚNG** — vùng trong suốt 62.6%. *Lưu ý: độ trung thực tổng vẫn 91.75%; với cách đo cũ (chỉ trung thực) ca này nằm sát ngưỡng — kiểm tra vùng trong suốt mới là chỉ số bắt lỗi rõ ràng.* |
+| Bóp méo hình dạng (ép ngang 65%) | Chặn | **BỊ CHẶN ĐÚNG** — hình dạng 0.4766, trung thực 65.69% |
+| Logo biến mất đoạn 1.5–2.6s | Chặn | **BỊ CHẶN ĐÚNG** — khung giữa trung thực 37.69% |
 
-### 2.4. Kiểm tra API AI thực tế & Prompt
-- **VieNeu TTS v4 (`api.vieneu.io`):** Live check không tốn credit → **PASS** (`707` giọng v4).
-- **Kling AI Singapore (`api-singapore.klingai.com`):** Live check không tốn credit → **PASS**.
-- **Google Gemini 4 (`gemini-4-hydrogen`):** Live ping 2 từ `"Sẵn sàng"` (chi phí cực nhỏ) → **PASS** (phản hồi thực: `"Sẵn sàng"`).
-- **Kiểm tra ngôn ngữ prompt trên 6 cảnh thực tế trong SQLite:** Toàn bộ `<= 2.400` ký tự; `resolveEnglishSceneAction` không trả tiếng Việt có dấu. → **PASS**
-- **Tạo clip video AI trả phí thật (Kling Video O1 / Gemini Omni) & TTS lồng tiếng thực tế:** **NOT TESTED** *(không tự động gọi sinh video/audio tốn credit của người dùng)*.
-
-### 2.5. Kiểm tra Logo PNG nền trong suốt (RGBA)
-- Tạo logo PNG `400×160` (`2.5:1`) nền trong suốt thực tế, đăng ký qua `registerOriginalLogo`:
-  - `SHA-256` file gốc trùng khớp byte-for-byte (`1c1a65be656bc4fd...`).
-  - `hasAlpha = true`.
-  - Kiểm tra sau FFmpeg overlay trên cả **3 tỷ lệ khung hình** qua **3 frame** (`start`, `middle`, `end`) và chỉ số `opaqueScore`:
-    - `9:16` (`1080×1920`): `logoFidelity = 98.52%`, `aspectRatioDeviation = 0.513%`, `withinFrameBounds = true`.
-    - `16:9` (`1920×1080`): `logoFidelity = 98.51%`, `aspectRatioDeviation = 0.513%`, `withinFrameBounds = true`.
-    - `1:1` (`1080×1080`): `logoFidelity = 98.52%`, `aspectRatioDeviation = 0.513%`, `withinFrameBounds = true`.
-  - → **PASS**
-
-### 2.6. Kiểm tra Pipeline Video Quảng Cáo hoàn chỉnh 3 cảnh (9s)
-*(Lưu ý minh bạch: sử dụng 3 clip kiểm thử FFmpeg có sẵn hình + âm tần số thật, không phải video sinh từ AI trả phí, để kiểm định thực tế toàn bộ pipeline hậu kỳ, phụ đề, nhạc nền, chuyển cảnh, banner liên hệ, nút CTA và logo overlay.)*
-- **`tiktok-9-16` (`1080×1920`):** `dur=9.02s`, `h264/yuv420p`, `aac`, `logoFidelity=98.52%` → **PASS**
-- **`youtube-16-9` (`1920×1080`):** `dur=9.02s`, `h264/yuv420p`, `aac`, `logoFidelity=98.51%` → **PASS**
-- **`facebook-feed-1-1` (`1080×1080`):** `dur=9.02s`, `h264/yuv420p`, `aac`, `logoFidelity=98.52%` → **PASS**
+Ngưỡng áp dụng (thống nhất giữa mã nguồn và test): trung bình ≥ 92%, từng khung ≥ 90%, vùng trong suốt ≥ 90%, lệch màu ≤ 12/255, tương quan hình dạng ≥ 0.90, lệch vị trí ≤ 1px, lệch tỷ lệ ≤ sai số làm tròn pixel.
 
 ---
 
-## 3. Các hạng mục `NOT TESTED`
-1. Cài đặt sạch & chạy `docker compose up --build` trên máy chủ **Linux** thực tế (không có Docker/WSL trên máy hiện tại).
-2. Sinh clip video quảng cáo thật bằng **Kling Video O1 / Gemini Omni** (tránh tốn credit).
-3. Kiểm thử trình duyệt E2E màn hình `LoginGate` khi bật `ADMIN_PASSWORD` trên máy chủ HTTPS thật.
+## 3. Hàng đợi (`server/tests/logoAndQueue.test.ts`)
+
+*Dùng bộ chạy tác vụ kiểm thử thay cho lời gọi AI để kiểm tra logic hàng đợi mà không tiêu tốn hạn mức. Kết quả này **không** dùng để xác nhận API AI thật.*
+
+| Hạng mục | Kết quả |
+|---|---|
+| Chống chạy trùng (full / tạo lại 1 cảnh / dựng lại) | **PASS** — cả 3 lời gọi thứ hai đều bị từ chối |
+| Timeout tác vụ (`QUEUE_TASK_TIMEOUT_MS=1500`) | **PASS** — tác vụ bị dừng, dự án chuyển `loi` với thông báo "vượt quá thời gian tối đa", cảnh đã xong giữ nguyên, khóa dự án được giải phóng |
+| Chính sách tự chạy tiếp | **PASS** — đúng cho: còn lượt/đủ mới, hết lượt, gián đoạn quá lâu, thiếu mốc gián đoạn, tắt công tắc |
+| Phục hồi sau restart + tự chạy tiếp thật qua hàng đợi | **PASS** — cảnh xong giữ `hoan-thanh`, cảnh dở về `cho-xu-ly`, tự chạy tiếp đúng 1 lần (`autoResumeCount=1`), lần gián đoạn thứ hai bị bỏ qua do vượt giới hạn |
 
 ---
 
-## 4. Cảnh báo bảo mật thư viện (`npm audit`)
-- `sharp <= 0.35.5-rc.1` (**high** — kế thừa từ `libvips`/`libheif`/`librsvg`; fix đề xuất `sharp@0.35.6`, **breaking change**).
-- `zod < 4.6.6` (**high** — nguy cơ tiêu thụ bộ nhớ với collection cực lớn; fix đề xuất `zod@4.6.7`, **breaking change**).
-- *Chưa tự nâng cấp major theo quy tắc bảo vệ dự án; cần lập kế hoạch nâng cấp riêng kèm kiểm thử hồi quy.*
+## 4. Kiểm thử tích hợp Production (`server/tests/productionIntegration.test.ts`)
+
+| Hạng mục | Kết quả |
+|---|---|
+| `npm start` (`startProd.mjs`, `NODE_ENV=production`, `ADMIN_PASSWORD`) → `/api/health` 200, SPA 200, SQLite 403, tắt SIGTERM sạch | **PASS** |
+| Tự giải mã khóa API khi import `db.ts` độc lập | **PASS** |
+| Bypass xác thực (`/API/`, `//api/`, `/api/settings/`, `..`), cookie/Bearer giả, CSRF (Origin lạ & `null`), fail-closed từ xa | **PASS** |
+| Live API: VieNeu (707 giọng), Kling AI Singapore, Gemini 4 (phản hồi thật) | **PASS** *(kiểm tra xác thực/ping, không sinh video)* |
+| Ngôn ngữ & độ dài prompt trên 6 cảnh thực tế | **PASS** |
+| Video 3 cảnh (clip FFmpeg + âm thanh + phụ đề + chuyển cảnh + banner + CTA + logo) 9:16 / 16:9 / 1:1 | **PASS** — 9.02s, h264/yuv420p + aac, trung thực logo 98.51–98.52%, ≥ 5 khung, không có "100%" trong thông điệp |
+
+---
+
+## 5. Chưa kiểm thử (NOT TESTED)
+
+1. **GitHub Actions CI trên Ubuntu:** đã tạo `.github/workflows/ci.yml` nhưng chưa chạy vì chưa push (theo yêu cầu chờ bạn đồng ý). Đây cũng là bằng chứng Linux duy nhất khả thi — máy hiện tại không có Docker/WSL.
+2. **Docker build / `docker compose up` trên Linux.**
+3. **Sinh 1 video quảng cáo thật từ Kling Video O1 / Gemini Omni** (tốn hạn mức, chưa được bạn cho phép).
+4. **E2E trình duyệt màn hình đăng nhập** trên HTTPS thật.
+
+## 6. Cảnh báo phụ thuộc (`npm audit`)
+- `sharp <= 0.35.5-rc.1` (high) — bản sửa `0.35.6` là breaking change.
+- `zod < 4.6.6` (high) — bản sửa `4.6.7` là breaking change.
+Chưa nâng cấp major theo quy tắc dự án.

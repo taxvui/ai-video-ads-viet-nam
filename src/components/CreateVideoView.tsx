@@ -870,12 +870,12 @@ export const CreateVideoView: React.FC<CreateVideoViewProps> = ({
               )}
             </div>
 
-            {/* Bước 2: Tải Logo nếu có (Bảo toàn 100%) */}
+            {/* Bước 2: Tải Logo nếu có (dùng đúng tệp gốc, không đưa vào AI) */}
             <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-extrabold text-emerald-400 flex items-center gap-1.5">
                   <ShieldCheck className="w-4 h-4" />
-                  <span>2. Logo thương hiệu gốc (Nếu có – Bảo toàn 100%)</span>
+                  <span>2. Logo thương hiệu gốc (Nếu có – ghép đúng tệp gốc, không vẽ lại)</span>
                 </span>
               </div>
 
@@ -1239,7 +1239,7 @@ export const CreateVideoView: React.FC<CreateVideoViewProps> = ({
                 <option value="">-- Không chèn logo --</option>
                 {logos.map((lg) => (
                   <option key={lg.id} value={lg.id}>
-                    {lg.name} ({lg.width}×{lg.height} • Khóa tỷ lệ 100%)
+                    {lg.name} ({lg.width}×{lg.height} • Khóa tỷ lệ)
                   </option>
                 ))}
               </select>

@@ -62,11 +62,78 @@ interface QueueTask {
   regenerateVoice?: boolean;
 }
 
+export class TaskAbortedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TaskAbortedError";
+  }
+}
+
+function readPositiveIntEnv(name: string, fallback: number, min: number, max: number): number {
+  const raw = Number(process.env[name]);
+  if (!Number.isFinite(raw)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(raw)));
+}
+
+/** Thời gian tối đa cho 1 tác vụ (mặc định 90 phút). Vượt quá sẽ hủy tại điểm kiểm tra kế tiếp và báo lỗi rõ ràng. */
+export function getQueueTaskTimeoutMs(): number {
+  return readPositiveIntEnv("QUEUE_TASK_TIMEOUT_MS", 90 * 60 * 1000, 1000, 6 * 60 * 60 * 1000);
+}
+
+export interface AutoResumePolicy {
+  enabled: boolean;
+  maxAutoResume: number;
+  windowMs: number;
+}
+
+export function getAutoResumePolicy(): AutoResumePolicy {
+  return {
+    enabled: (process.env.QUEUE_AUTO_RESUME_ON_RESTART || "true").toLowerCase() !== "false",
+    maxAutoResume: readPositiveIntEnv("QUEUE_MAX_AUTO_RESUME", 1, 0, 5),
+    windowMs: readPositiveIntEnv("QUEUE_AUTO_RESUME_WINDOW_MIN", 120, 1, 24 * 60) * 60 * 1000,
+  };
+}
+
+/**
+ * Quyết định có an toàn để tự động chạy tiếp một dự án bị gián đoạn hay không:
+ * - Chính sách đang bật; chưa vượt số lần tự chạy tiếp tối đa;
+ * - Bị gián đoạn gần đây (tránh tự động tiêu tốn hạn mức AI cho tác vụ đã cũ);
+ * - Không phải lỗi do người dùng/nhà cung cấp (chỉ áp dụng cho gián đoạn do máy chủ).
+ */
+export function shouldAutoResumeProject(
+  project: Pick<VideoProject, "autoResumeCount" | "interruptedAt">,
+  policy: AutoResumePolicy,
+  nowMs: number = Date.now()
+): boolean {
+  if (!policy.enabled) return false;
+  if ((project.autoResumeCount ?? 0) >= policy.maxAutoResume) return false;
+  if (!project.interruptedAt) return false;
+  const interruptedMs = Date.parse(project.interruptedAt);
+  if (!Number.isFinite(interruptedMs)) return false;
+  return nowMs - interruptedMs <= policy.windowMs;
+}
+
+type TaskRunner = (task: QueueTask, signal: AbortSignal) => Promise<void>;
+
 class VideoJobQueueManager {
   private queue: QueueTask[] = [];
   private activeCount = 0;
   private activeProjects = new Set<string>();
   private shuttingDown = false;
+  private abortControllers = new Map<string, AbortController>();
+  private lastRecoveredProjectIds: string[] = [];
+  private taskRunner: TaskRunner = (task, signal) => this.executeTask(task, signal);
+
+  /** Chỉ dùng trong kiểm thử logic hàng đợi (không dùng để giả lập kết quả AI). Truyền null để khôi phục. */
+  public __setTaskRunnerForTests(runner: TaskRunner | null): void {
+    this.taskRunner = runner ?? ((task, signal) => this.executeTask(task, signal));
+  }
+
+  /** Chỉ dùng trong kiểm thử: bỏ qua bước kiểm tra khóa API khi đưa vào hàng đợi. */
+  private skipProviderCheckForTests = false;
+  public __setSkipProviderCheckForTests(skip: boolean): void {
+    this.skipProviderCheckForTests = skip;
+  }
 
   public getQueueSnapshot(): { queuedCount: number; activeCount: number; activeProjectIds: string[] } {
     return {
@@ -96,14 +163,18 @@ class VideoJobQueueManager {
       "dang-kiem-dinh-logo",
     ]);
     let recovered = 0;
+    const recoveredIds: string[] = [];
+    const nowIso = new Date().toISOString();
     for (const prj of listProjects()) {
       let modified = false;
       if (runningStatuses.has(prj.status)) {
         prj.status = "loi";
+        prj.interruptedAt = prj.updatedAt || nowIso;
         prj.errorMessage =
-          "Máy chủ đã khởi động lại trong khi tác vụ đang xử lý. Các phân cảnh đã hoàn tất vẫn được giữ nguyên — vui lòng nhấn 'Thử lại' để tiếp tục.";
-        prj.currentStepMessage = "Tạm dừng do máy chủ khởi động lại — nhấn 'Thử lại' để tiếp tục";
+          "Máy chủ đã khởi động lại trong khi tác vụ đang xử lý. Các phân cảnh đã hoàn tất vẫn được giữ nguyên — hệ thống sẽ tự chạy tiếp nếu an toàn, hoặc bạn có thể nhấn 'Thử lại'.";
+        prj.currentStepMessage = "Tạm dừng do máy chủ khởi động lại";
         modified = true;
+        recoveredIds.push(prj.id);
       }
       for (const sc of prj.scenes) {
         if (sc.status === "dang-tao") {
@@ -117,7 +188,43 @@ class VideoJobQueueManager {
         recovered++;
       }
     }
+    this.lastRecoveredProjectIds = recoveredIds;
     return recovered;
+  }
+
+  /**
+   * Tự động đưa lại vào hàng đợi các dự án vừa bị gián đoạn khi an toàn (gọi sau recoverStalledProjectsOnStartup,
+   * chỉ khi máy chủ thật khởi động). Các cảnh đã hoàn tất được bỏ qua nên chỉ tạo tiếp phần còn thiếu.
+   */
+  public autoResumeRecoveredProjects(policy: AutoResumePolicy = getAutoResumePolicy()): {
+    resumed: string[];
+    skipped: string[];
+  } {
+    const resumed: string[] = [];
+    const skipped: string[] = [];
+    for (const id of this.lastRecoveredProjectIds) {
+      const prj = getProjectById(id);
+      if (!prj || !shouldAutoResumeProject(prj, policy)) {
+        skipped.push(id);
+        continue;
+      }
+      prj.autoResumeCount = (prj.autoResumeCount ?? 0) + 1;
+      upsertProject(prj);
+      try {
+        const queued = this.enqueueFullProject(id);
+        if (queued.status === "trong-hang-doi") {
+          queued.currentStepMessage = `Tự động chạy tiếp sau khi máy chủ khởi động lại (lần ${prj.autoResumeCount}/${policy.maxAutoResume})...`;
+          upsertProject(queued);
+          resumed.push(id);
+        } else {
+          skipped.push(id);
+        }
+      } catch {
+        skipped.push(id);
+      }
+    }
+    this.lastRecoveredProjectIds = [];
+    return { resumed, skipped };
   }
 
   /**
@@ -151,15 +258,18 @@ class VideoJobQueueManager {
 
   public beginShutdown(): void {
     this.shuttingDown = true;
+    // Giữ nguyên trạng thái "trong-hang-doi" để lần khởi động sau phục hồi & tự chạy tiếp nếu an toàn
     const dropped = this.queue.splice(0, this.queue.length);
     for (const task of dropped) {
       const prj = getProjectById(task.projectId);
       if (prj && prj.status === "trong-hang-doi") {
-        prj.status = "loi";
-        prj.errorMessage = "Máy chủ đang tắt để bảo trì. Vui lòng nhấn 'Thử lại' sau khi máy chủ hoạt động lại.";
-        prj.currentStepMessage = "Hàng đợi tạm dừng do bảo trì máy chủ";
+        prj.currentStepMessage = "Máy chủ đang bảo trì — tác vụ sẽ được phục hồi khi máy chủ khởi động lại";
         upsertProject(prj);
       }
+    }
+    // Dừng các tác vụ đang chạy tại điểm kiểm tra kế tiếp
+    for (const ctrl of this.abortControllers.values()) {
+      ctrl.abort(new TaskAbortedError("Máy chủ đang tắt để bảo trì."));
     }
   }
 
@@ -180,7 +290,7 @@ class VideoJobQueueManager {
     const hasAnyTtsKey =
       useNativeDialogue || Boolean(cfg.vieneuApiKey || cfg.geminiApiKey);
 
-    if (!videoProvider.isConfigured() || !hasAnyTtsKey) {
+    if (!this.skipProviderCheckForTests && (!videoProvider.isConfigured() || !hasAnyTtsKey)) {
       const missingParts: string[] = [];
       if (!videoProvider.isConfigured()) {
         missingParts.push(`API Tạo Video AI (${videoProvider.displayName})`);
@@ -296,11 +406,33 @@ class VideoJobQueueManager {
       this.activeCount++;
       this.activeProjects.add(task.projectId);
 
-      this.executeTask(task)
+      const controller = new AbortController();
+      this.abortControllers.set(task.projectId, controller);
+      const timeoutMs = getQueueTaskTimeoutMs();
+      const timeoutTimer = setTimeout(() => {
+        const minutes = Math.round(timeoutMs / 60000);
+        controller.abort(
+          new TaskAbortedError(
+            `Tác vụ vượt quá thời gian tối đa ${minutes >= 1 ? `${minutes} phút` : `${Math.round(timeoutMs / 1000)} giây`} và đã được dừng. Các cảnh đã hoàn tất vẫn được giữ nguyên — vui lòng nhấn 'Thử lại'.`
+          )
+        );
+        const prj = getProjectById(task.projectId);
+        if (prj && prj.status !== "hoan-thanh") {
+          prj.status = "loi";
+          prj.errorMessage = (controller.signal.reason as Error)?.message || "Tác vụ vượt quá thời gian tối đa.";
+          prj.currentStepMessage = "Đã dừng do vượt quá thời gian tối đa";
+          upsertProject(prj);
+        }
+      }, timeoutMs);
+      timeoutTimer.unref?.();
+
+      this.taskRunner(task, controller.signal)
         .catch((err) => {
           console.error(`[Hàng đợi tác vụ] Lỗi không mong muốn ở dự án ${task.projectId}:`, err);
         })
         .finally(() => {
+          clearTimeout(timeoutTimer);
+          this.abortControllers.delete(task.projectId);
           this.activeCount--;
           this.activeProjects.delete(task.projectId);
           this.pump();
@@ -461,7 +593,13 @@ class VideoJobQueueManager {
     return refs.slice(0, 6);
   }
 
-  private async executeTask(task: QueueTask): Promise<void> {
+  private async executeTask(task: QueueTask, signal?: AbortSignal): Promise<void> {
+    const throwIfAborted = () => {
+      if (signal?.aborted) {
+        const reason = signal.reason;
+        throw reason instanceof Error ? reason : new TaskAbortedError("Tác vụ đã bị dừng.");
+      }
+    };
     const project = getProjectById(task.projectId);
     if (!project) return;
 
@@ -591,6 +729,7 @@ class VideoJobQueueManager {
         const sc = project.scenes[i];
         const text = sc.narrationText.trim();
         if (!text) continue;
+        throwIfAborted();
 
         project.currentStepMessage = `Đang tạo & căn khớp giọng đọc tiếng Việt cho ${sc.title}/${project.scenes.length}...`;
         upsertProject(project);
@@ -707,6 +846,7 @@ class VideoJobQueueManager {
         let scene1AnchorPngPath = "";
 
         for (let i = 0; i < project.scenes.length; i++) {
+          throwIfAborted();
           const sc = project.scenes[i];
 
           // Nếu Cảnh 1 đã hoàn thành sẵn từ trước, trích xuất khung neo để giữ đồng nhất cho Cảnh 2..N
@@ -871,6 +1011,7 @@ class VideoJobQueueManager {
       }
 
       // BƯỚC 4: Ghép các cảnh, âm thanh, phụ đề tiếng Việt (Tách biệt hoàn toàn khỏi Logo)
+      throwIfAborted();
       const allCompleted = project.scenes.filter(
         (s) => s.videoClipPath && fs.existsSync(s.videoClipPath)
       );
@@ -902,7 +1043,8 @@ class VideoJobQueueManager {
 
       project.rawCompositedWithoutLogoPath = rawResult.rawVideoPath;
 
-      // BƯỚC 5: Chèn trực tiếp Logo gốc bằng lớp đồ họa riêng & Kiểm định bảo toàn Logo 100%
+      // BƯỚC 5: Chèn trực tiếp Logo gốc bằng lớp đồ họa riêng & kiểm định nhiều khung hình
+      throwIfAborted();
       project.status = "dang-kiem-dinh-logo";
       project.progressPercent = 94;
       project.currentStepMessage =
@@ -939,7 +1081,11 @@ class VideoJobQueueManager {
       project.status = "hoan-thanh";
       project.progressPercent = 100;
       project.errorMessage = "";
-      project.currentStepMessage = "Đã hoàn tất tạo video MP4 & xác thực bảo toàn Logo gốc 100%!";
+      project.autoResumeCount = 0;
+      project.interruptedAt = undefined;
+      project.currentStepMessage = project.logoOverlay.enabled
+        ? "Đã hoàn tất video MP4: tệp logo nguồn khớp SHA-256 và logo trên video đạt kiểm định nhiều khung hình."
+        : "Đã hoàn tất video MP4 (dự án không gắn logo).";
       upsertProject(project);
 
       const exportRecord: ExportedVideoRecord = {
@@ -967,6 +1113,14 @@ class VideoJobQueueManager {
         project.status = "tam-dung-chua-ket-noi-api";
         project.errorMessage = err.message;
         project.currentStepMessage = "Tạm dừng: Chờ kết nối khóa API AI thực tế";
+      } else if (err instanceof TaskAbortedError) {
+        project.status = "loi";
+        project.interruptedAt = new Date().toISOString();
+        project.errorMessage = err.message;
+        project.currentStepMessage = "Tác vụ đã dừng — các cảnh đã hoàn tất được giữ nguyên, nhấn 'Thử lại' để tiếp tục";
+        for (const sc of project.scenes) {
+          if (sc.status === "dang-tao") sc.status = "cho-xu-ly";
+        }
       } else {
         project.status = "loi";
         project.errorMessage =

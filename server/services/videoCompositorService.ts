@@ -1197,7 +1197,7 @@ export async function composeRawVideoWithoutLogo(params: {
 /**
  * GIAI ĐOẠN 2 (HỆ THỐNG GHÉP LOGO ĐỘC LẬP & KIỂM ĐỊNH BẢO TOÀN LOGO GỐC TUYỆT ĐỐI - MỤC VI):
  * - Lấy trực tiếp tệp Logo gốc từ Kho Bảo Toàn Logo (Logo Vault).
- * - Tính toán kích thước với tỷ lệ rộng/cao KHÓA CỨNG 100%.
+ * - Tính toán kích thước với tỷ lệ rộng/cao KHÓA CỨNG (chỉ sai số làm tròn pixel).
  * - Ghép trực tiếp lên video bằng lớp đồ họa RGBA riêng biệt (Lanczos3).
  * - Chạy Cổng Kiểm Định Bảo Toàn Logo sau khi dựng (SHA-256 + tỷ lệ + biên an toàn + độ trung thực điểm ảnh).
  * - Nếu bị biến dạng -> CHẶN XUẤT VIDEO NGAY LẬP TỨC.

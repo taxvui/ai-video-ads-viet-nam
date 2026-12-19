@@ -24,17 +24,25 @@ const FFPROBE_TIMEOUT_MS = 15_000;
 const FFPROBE_MAX_BUFFER = 5 * 1024 * 1024;
 
 /**
- * Ngưỡng độ trung thực điểm ảnh khi kiểm định trên khung hình MP4 xuất ra:
- * - Khác với đối chiếu mã băm SHA-256 (khớp tuyệt đối 100% từng byte trên tệp logo gốc),
- *   video xuất ra được mã hóa lossy bằng H.264 với lấy mẫu màu con YUV420p (4:2:0) ở CRF 15.
- * - Quá trình chuyển RGB -> YUV420p -> RGB tất yếu gây sai số nhỏ ở biên sắc nét có độ tương phản cao
- *   (thực tế đo được trên khung hình hợp lệ đạt ~95%–98%, bài kiểm thử chuẩn đạt ~97.21%).
- * - Vì vậy đặt ngưỡng kép: trung bình toàn bộ khung lấy mẫu >= 92% VÀ từng khung hình
- *   (cả toàn hộp logo lẫn riêng vùng điểm ảnh có alpha > 0) đều phải >= 90%, đảm bảo phát hiện ngay
- *   nếu logo biến mất, lệch vị trí, sai màu hoặc bị biến dạng ở đầu/giữa/cuối video.
+ * TÁCH BẠCH HAI LOẠI KIỂM ĐỊNH:
+ * 1. Tệp logo nguồn: đối chiếu SHA-256 — phải KHỚP TUYỆT ĐỐI từng byte (bất kỳ thay đổi nào đều chặn xuất).
+ * 2. Logo hiển thị trên video: video xuất ra mã hóa lossy H.264, lấy mẫu màu YUV420p (4:2:0), CRF 15,
+ *    nên KHÔNG THỂ bảo toàn từng điểm ảnh 100%. Chuyển RGB -> YUV420p -> RGB gây sai số nhỏ ở biên có độ tương phản cao
+ *    (đo thực tế trên khung hợp lệ ~95%–99%). Vì vậy kiểm định theo dung sai, trên NHIỀU khung đại diện:
+ *    - Độ trung thực trung bình >= 92% và từng khung (toàn hộp & vùng logo đục) >= 90%;
+ *    - Vùng trong suốt của logo phải giữ nguyên nền video (không bị phủ hộp/viền) >= 90%;
+ *    - Lệch màu trung bình mỗi kênh R/G/B ở vùng logo đục <= 12/255;
+ *    - Tương quan hình dạng (độ sáng) >= 0.90 (khi logo có đủ chi tiết để đo);
+ *    - Vị trí: khớp tốt nhất phải nằm đúng tọa độ dự kiến (lệch <= 1px).
  */
 const OVERALL_FIDELITY_THRESHOLD = 92;
 const MIN_FRAME_FIDELITY_THRESHOLD = 90;
+const MIN_TRANSPARENT_REGION_THRESHOLD = 90;
+const MAX_MEAN_COLOR_SHIFT = 12;
+const MIN_SHAPE_CORRELATION = 0.9;
+const MAX_POSITION_OFFSET_PX = 1;
+const POSITION_SEARCH_RADIUS_PX = 3;
+const MIN_LUMA_STD_FOR_SHAPE = 4;
 
 function verifyPathInsideDir(targetPath: string, allowedDir: string): boolean {
   if (!targetPath || !allowedDir) return false;
@@ -141,10 +149,10 @@ function computeVerificationTimestamps(durationSec: number): number[] {
     const end = Math.max(0, durationSec - 0.15);
     rawTimestamps = [start, end];
   } else {
+    // 5 khung đại diện xuyên suốt video: đầu, 25%, giữa, 75%, cuối
     const start = Math.min(0.3, durationSec * 0.1);
-    const middle = durationSec * 0.5;
     const end = Math.max(0, durationSec - 0.4);
-    rawTimestamps = [start, middle, end];
+    rawTimestamps = [start, durationSec * 0.25, durationSec * 0.5, durationSec * 0.75, end];
   }
 
   const unique: number[] = [];
@@ -312,7 +320,7 @@ export interface ComputedLogoPlacement {
 }
 
 /**
- * Tính toán vị trí & kích thước lớp phủ logo trên khung hình video với TỶ LỆ KHÓA CỨNG 100%.
+ * Tính toán vị trí & kích thước lớp phủ logo trên khung hình video với TỶ LỆ KHÓA CỨNG (chỉ sai số làm tròn pixel).
  * Đảm bảo logo nằm trọn trong khung hình, không bao giờ bị cắt (crop) hay kéo giãn.
  */
 export function computeLockedLogoPlacement(
@@ -515,6 +523,38 @@ export async function verifyLogoIntegrityAfterRender(params: {
     fullScore: number;
     opaqueScore: number;
     frameScore: number;
+    transparentScore: number;
+    colorShift: number;
+    shapeCorrelation: number;
+    positionOffsetPx: number;
+  }
+
+  const lumaOf = (buf: Buffer, i: number) => 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
+
+  function pearson(a: Float64Array, b: Float64Array): { r: number; stdA: number } {
+    const n = a.length;
+    if (n === 0) return { r: 0, stdA: 0 };
+    let sa = 0;
+    let sb = 0;
+    for (let i = 0; i < n; i++) {
+      sa += a[i];
+      sb += b[i];
+    }
+    const ma = sa / n;
+    const mb = sb / n;
+    let cov = 0;
+    let va = 0;
+    let vb = 0;
+    for (let i = 0; i < n; i++) {
+      const da = a[i] - ma;
+      const db = b[i] - mb;
+      cov += da * db;
+      va += da * da;
+      vb += db * db;
+    }
+    const stdA = Math.sqrt(va / n);
+    if (va === 0 || vb === 0) return { r: 0, stdA };
+    return { r: cov / Math.sqrt(va * vb), stdA };
   }
 
   const frameResults: FrameCheckResult[] = [];
@@ -559,6 +599,10 @@ export async function verifyLogoIntegrityAfterRender(params: {
             fullScore: 0,
             opaqueScore: 0,
             frameScore: 0,
+            transparentScore: 0,
+            colorShift: 255,
+            shapeCorrelation: 0,
+            positionOffsetPx: 99,
           });
           continue;
         }
@@ -576,12 +620,22 @@ export async function verifyLogoIntegrityAfterRender(params: {
             .toBuffer(),
         ]);
 
+        const pixelCount = renderedWidth * renderedHeight;
+        const expectedLuma = new Float64Array(pixelCount);
+        const actualLuma = new Float64Array(pixelCount);
+
         let totalChannelDiff = 0;
         let channelCount = 0;
         let opaqueChannelDiff = 0;
         let opaqueChannelCount = 0;
+        let transparentChannelDiff = 0;
+        let transparentChannelCount = 0;
+        let signedR = 0;
+        let signedG = 0;
+        let signedB = 0;
+        let opaquePixelCount = 0;
 
-        for (let i = 0; i < actualCrop.length; i += 4) {
+        for (let i = 0, p = 0; i < actualCrop.length; i += 4, p++) {
           const alphaByte = resizedOriginalLogo[i + 3];
           const alpha = alphaByte / 255;
           const expectedR = Math.round(resizedOriginalLogo[i] * alpha + bgCrop[i] * (1 - alpha));
@@ -595,10 +649,21 @@ export async function verifyLogoIntegrityAfterRender(params: {
           totalChannelDiff += dR + dG + dB;
           channelCount += 3;
 
-          // Kiểm tra riêng vùng điểm ảnh logo thực sự hiển thị (alpha >= 64) để nền trong suốt không thổi phồng điểm
+          expectedLuma[p] = 0.299 * expectedR + 0.587 * expectedG + 0.114 * expectedB;
+          actualLuma[p] = lumaOf(actualCrop, i);
+
+          // Vùng logo thực sự hiển thị (alpha >= 64): đo độ trung thực & lệch màu có dấu
           if (alphaByte >= 64) {
             opaqueChannelDiff += dR + dG + dB;
             opaqueChannelCount += 3;
+            signedR += actualCrop[i] - expectedR;
+            signedG += actualCrop[i + 1] - expectedG;
+            signedB += actualCrop[i + 2] - expectedB;
+            opaquePixelCount++;
+          } else if (alphaByte <= 8) {
+            // Vùng trong suốt: nền video phải giữ nguyên (phát hiện hộp nền/viền bị vẽ thêm)
+            transparentChannelDiff += dR + dG + dB;
+            transparentChannelCount += 3;
           }
         }
 
@@ -610,6 +675,70 @@ export async function verifyLogoIntegrityAfterRender(params: {
             ? Number(Math.max(0, 100 - (opaqueChannelDiff / opaqueChannelCount / 255) * 100).toFixed(2))
             : 0;
 
+        const transparentScore =
+          transparentChannelCount > 0
+            ? Number(
+                Math.max(0, 100 - (transparentChannelDiff / transparentChannelCount / 255) * 100).toFixed(2)
+              )
+            : 100;
+
+        const colorShift =
+          opaquePixelCount > 0
+            ? Number(
+                Math.max(
+                  Math.abs(signedR / opaquePixelCount),
+                  Math.abs(signedG / opaquePixelCount),
+                  Math.abs(signedB / opaquePixelCount)
+                ).toFixed(2)
+              )
+            : 255;
+
+        const shape = pearson(expectedLuma, actualLuma);
+        // Logo đơn sắc trùng màu nền không đủ chi tiết để đo hình dạng -> coi là đạt (các chỉ số màu vẫn kiểm tra)
+        const shapeCorrelation =
+          shape.stdA < MIN_LUMA_STD_FOR_SHAPE ? 1 : Number(shape.r.toFixed(4));
+
+        // Kiểm tra vị trí: dò lệch ±R px quanh tọa độ dự kiến, khớp tốt nhất phải nằm đúng vị trí
+        let positionOffsetPx = 0;
+        if (shape.stdA >= MIN_LUMA_STD_FOR_SHAPE) {
+          const R = POSITION_SEARCH_RADIUS_PX;
+          const left = Math.max(0, x - R);
+          const top = Math.max(0, y - R);
+          const right = Math.min(finalW, x + renderedWidth + R);
+          const bottom = Math.min(finalH, y + renderedHeight + R);
+          const padW = right - left;
+          const padH = bottom - top;
+          const padded = await sharp(finalFramePng)
+            .extract({ left, top, width: padW, height: padH })
+            .ensureAlpha()
+            .raw()
+            .toBuffer();
+          let bestR = -2;
+          let bestDx = 0;
+          let bestDy = 0;
+          const sample = new Float64Array(pixelCount);
+          for (let dy = -R; dy <= R; dy++) {
+            for (let dx = -R; dx <= R; dx++) {
+              const ox = x + dx - left;
+              const oy = y + dy - top;
+              if (ox < 0 || oy < 0 || ox + renderedWidth > padW || oy + renderedHeight > padH) continue;
+              for (let row = 0; row < renderedHeight; row++) {
+                for (let col = 0; col < renderedWidth; col++) {
+                  const srcIdx = ((oy + row) * padW + (ox + col)) * 4;
+                  sample[row * renderedWidth + col] = lumaOf(padded, srcIdx);
+                }
+              }
+              const r = pearson(expectedLuma, sample).r;
+              if (r > bestR + 1e-6) {
+                bestR = r;
+                bestDx = dx;
+                bestDy = dy;
+              }
+            }
+          }
+          positionOffsetPx = Math.max(Math.abs(bestDx), Math.abs(bestDy));
+        }
+
         const frameScore = opaqueChannelCount > 0 ? Math.min(fullScore, opaqueScore) : 0;
 
         frameResults.push({
@@ -617,6 +746,10 @@ export async function verifyLogoIntegrityAfterRender(params: {
           fullScore,
           opaqueScore,
           frameScore,
+          transparentScore,
+          colorShift,
+          shapeCorrelation,
+          positionOffsetPx,
         });
       }
     }
@@ -643,23 +776,50 @@ export async function verifyLogoIntegrityAfterRender(params: {
 
   // Báo cáo điểm THẤP NHẤT làm pixelFidelityScore để phát hiện mọi sai lệch ở đầu/giữa/cuối video
   const pixelFidelityScore = Number(minFrameScore.toFixed(2));
+  const minTransparentScore = hasFrameResults
+    ? Math.min(...frameResults.map((r) => r.transparentScore))
+    : 0;
+  const maxColorShift = hasFrameResults
+    ? Math.max(...frameResults.map((r) => r.colorShift))
+    : 255;
+  const minShapeCorrelation = hasFrameResults
+    ? Math.min(...frameResults.map((r) => r.shapeCorrelation))
+    : 0;
+  const maxPositionOffsetPx = hasFrameResults
+    ? Math.max(...frameResults.map((r) => r.positionOffsetPx))
+    : 99;
 
   const fidelityOk =
     hasFrameResults &&
     avgFrameScore >= OVERALL_FIDELITY_THRESHOLD &&
     minFrameScore >= MIN_FRAME_FIDELITY_THRESHOLD &&
     minOpaqueScore >= MIN_FRAME_FIDELITY_THRESHOLD;
+  const transparencyOk = minTransparentScore >= MIN_TRANSPARENT_REGION_THRESHOLD;
+  const colorOk = maxColorShift <= MAX_MEAN_COLOR_SHIFT;
+  const shapeOk = minShapeCorrelation >= MIN_SHAPE_CORRELATION;
+  const positionOk = maxPositionOffsetPx <= MAX_POSITION_OFFSET_PX;
 
   const frameBreakdownText = frameResults
     .map(
       (r) =>
-        `${r.timestampSec.toFixed(2)}s: ${r.frameScore.toFixed(2)}% (toàn khung ${r.fullScore.toFixed(
+        `${r.timestampSec.toFixed(2)}s: ${r.frameScore.toFixed(2)}% (vùng logo ${r.opaqueScore.toFixed(
           2
-        )}%, vùng logo ${r.opaqueScore.toFixed(2)}%)`
+        )}%, trong suốt ${r.transparentScore.toFixed(2)}%, lệch màu ${r.colorShift.toFixed(
+          1
+        )}, hình dạng ${r.shapeCorrelation.toFixed(3)}, vị trí ±${r.positionOffsetPx}px)`
     )
     .join("; ");
 
-  const verified = hashMatched && overlayPngReadable && aspectOk && framesInBounds && fidelityOk;
+  const verified =
+    hashMatched &&
+    overlayPngReadable &&
+    aspectOk &&
+    framesInBounds &&
+    fidelityOk &&
+    transparencyOk &&
+    colorOk &&
+    shapeOk &&
+    positionOk;
 
   const report: LogoIntegrityReport = {
     verified,
@@ -678,9 +838,15 @@ export async function verifyLogoIntegrityAfterRender(params: {
     pixelFidelityScore,
     alphaPreserved: logo.hasAlpha,
     blockedExport: !verified,
+    sampledFrameCount: frameResults.length,
+    avgFidelityScore: avgFrameScore,
+    minTransparentScore,
+    maxColorShift,
+    minShapeCorrelation,
+    maxPositionOffsetPx,
     message: verified
-      ? `Đạt chuẩn Bảo toàn Logo gốc 100%: Mã SHA-256 trùng khớp, PNG lớp phủ hợp lệ, khóa cứng tỷ lệ ${logo.width}×${logo.height}, độ trung thực thấp nhất ${pixelFidelityScore}% (TB ${avgFrameScore}%) qua ${frameResults.length} khung [${frameBreakdownText}].`
-      : `CẢNH BÁO VI PHẠM BẢO TOÀN LOGO: Phát hiện sai lệch (SHA-256=${hashMatched}, PNG=${overlayPngReadable}, Tỷ lệ=${aspectOk}, Khung an toàn=${framesInBounds}, Độ trung thực thấp nhất=${pixelFidelityScore}%, TB=${avgFrameScore}%, Chi tiết=[${frameBreakdownText || "không có dữ liệu khung hình"}]). Đã chặn xuất video, yêu cầu xử lý lại!`,
+      ? `Đạt kiểm định logo. Tệp nguồn: SHA-256 khớp tuyệt đối, PNG lớp phủ hợp lệ ${logo.width}×${logo.height}. Logo trên video (nén H.264 lossy nên đánh giá theo dung sai, không phải bảo toàn từng điểm ảnh): độ trung thực thấp nhất ${pixelFidelityScore}% (TB ${avgFrameScore}%) qua ${frameResults.length} khung, lệch tỷ lệ ${aspectRatioDeviationPercent.toFixed(3)}%, vùng trong suốt ${minTransparentScore}%, lệch màu tối đa ${maxColorShift}/255, tương quan hình dạng ${minShapeCorrelation}, lệch vị trí ±${maxPositionOffsetPx}px [${frameBreakdownText}].`
+      : `CHẶN XUẤT VIDEO — logo không đạt kiểm định (SHA-256=${hashMatched}, PNG=${overlayPngReadable}, Tỷ lệ=${aspectOk}, Khung an toàn=${framesInBounds}, Trung thực=${fidelityOk} [thấp nhất ${pixelFidelityScore}%, TB ${avgFrameScore}%], Trong suốt=${transparencyOk} [${minTransparentScore}%], Màu=${colorOk} [${maxColorShift}/255], Hình dạng=${shapeOk} [${minShapeCorrelation}], Vị trí=${positionOk} [±${maxPositionOffsetPx}px]; Chi tiết=[${frameBreakdownText || "không có dữ liệu khung hình"}]). Yêu cầu xử lý lại!`,
   };
 
   if (!verified) {

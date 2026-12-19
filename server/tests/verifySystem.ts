@@ -279,7 +279,7 @@ async function runVerification() {
     deleteProject(testPrjId);
   }
 
-  console.log("4. Kiểm thử thực tế bộ dựng phim FFmpeg 2 giai đoạn + Bảo toàn Logo gốc 100%...");
+  console.log("4. Kiểm thử thực tế bộ dựng phim FFmpeg 2 giai đoạn + Kiểm định logo nhiều khung hình...");
   assert.ok(ffmpegPath, "FFmpeg binary phải sẵn sàng");
 
   const clipA = path.join(DIRS.temp, "verify_clip_a.mp4");
@@ -496,7 +496,7 @@ async function runVerification() {
     }
   }
 
-  console.log("\n✅ TẤT CẢ BÀI KIỂM ĐỊNH KỸ THUẬT & BẢO TOÀN LOGO GỐC ĐỀU VƯỢT QUA 100%!");
+  console.log("\n✅ TẤT CẢ BÀI KIỂM ĐỊNH KỸ THUẬT & KIỂM ĐỊNH LOGO ĐỀU ĐẠT!");
 }
 
 runVerification().catch((err) => {

@@ -14,7 +14,8 @@
     "test:integrity": "tsx server/tests/verifySystem.ts",
     "test:security": "tsx server/tests/securityAndApi.test.ts",
     "test:integration": "tsx server/tests/productionIntegration.test.ts",
-    "test:all": "npm run typecheck && npm run build && npm run test:integrity && npm run test:security && npm run test:integration"
+    "test:logo-queue": "tsx server/tests/logoAndQueue.test.ts",
+    "test:all": "npm run typecheck && npm run build && npm run test:integrity && npm run test:security && npm run test:logo-queue && npm run test:integration"
   },
   "dependencies": {
     "@google/genai": "^3.8.0",

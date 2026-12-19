@@ -395,6 +395,18 @@ export interface LogoIntegrityReport {
   alphaPreserved: boolean;
   blockedExport: boolean;
   message: string;
+  /** Số khung hình đại diện đã lấy mẫu xuyên suốt video */
+  sampledFrameCount?: number;
+  /** Điểm trung thực trung bình qua các khung lấy mẫu */
+  avgFidelityScore?: number;
+  /** Điểm thấp nhất của vùng trong suốt (nền phải giữ nguyên, không bị phủ hộp/viền) */
+  minTransparentScore?: number;
+  /** Độ lệch màu trung bình lớn nhất trên một kênh R/G/B (thang 0–255) ở vùng logo đục */
+  maxColorShift?: number;
+  /** Hệ số tương quan hình dạng (độ sáng) thấp nhất giữa logo kỳ vọng và logo trên video */
+  minShapeCorrelation?: number;
+  /** Độ lệch vị trí lớn nhất phát hiện được (pixel) */
+  maxPositionOffsetPx?: number;
 }
 
 export type ProjectJobStatus =
@@ -478,6 +490,10 @@ export interface VideoProject {
   logoIntegrityReport: LogoIntegrityReport | null;
   createdAt: string;
   updatedAt: string;
+  /** Số lần hệ thống đã tự động chạy tiếp sau khi máy chủ khởi động lại */
+  autoResumeCount?: number;
+  /** Thời điểm tác vụ bị gián đoạn gần nhất */
+  interruptedAt?: string;
 }
 
 export interface ProviderStatusInfo {
