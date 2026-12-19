@@ -19,6 +19,51 @@ function guessMimeType(filePath: string): string {
   return "image/png";
 }
 
+function safeParseJsonObject<T>(raw: string | undefined): T | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (!cleaned) return null;
+  try {
+    const parsed = JSON.parse(cleaned) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as T;
+  } catch {
+    return null;
+  }
+}
+
+function isValidNormalizedBox(
+  box: unknown
+): box is { ymin: number; xmin: number; ymax: number; xmax: number } {
+  if (!box || typeof box !== "object") return false;
+  const b = box as Record<string, unknown>;
+  const { ymin, xmin, ymax, xmax } = b;
+  if (
+    typeof ymin !== "number" ||
+    typeof xmin !== "number" ||
+    typeof ymax !== "number" ||
+    typeof xmax !== "number"
+  ) {
+    return false;
+  }
+  if (
+    !Number.isFinite(ymin) ||
+    !Number.isFinite(xmin) ||
+    !Number.isFinite(ymax) ||
+    !Number.isFinite(xmax)
+  ) {
+    return false;
+  }
+  if (ymin < 0 || xmin < 0 || ymax > 1000 || xmax > 1000) return false;
+  return ymin < ymax && xmin < xmax;
+}
+
 /**
  * Xây dựng mô tả đặc trưng ngoại hình nhân vật hư cấu (KHÔNG chứa tên riêng người thật,
  * KHÔNG coi là người của công chúng hay sao chép danh tính cá nhân) khi chưa gọi Vision API.
@@ -73,6 +118,9 @@ export async function analyzeUploadedCharacterVisualTraits(params: {
     });
 
     const imgBytes = fs.readFileSync(params.imagePath);
+    if (!imgBytes || imgBytes.length === 0) {
+      return fallback;
+    }
     const mimeType = guessMimeType(params.imagePath);
 
     const schema = {
@@ -154,7 +202,7 @@ ${params.userNotesVi ? `Additional user styling note: ${params.userNotesVi}` : "
       } as never,
     });
 
-    const parsed = JSON.parse(interaction.output_text || "{}") as {
+    const parsed = safeParseJsonObject<{
       demeanorVi?: string;
       facialContoursVi?: string;
       hairstyleVi?: string;
@@ -163,9 +211,9 @@ ${params.userNotesVi ? `Additional user styling note: ${params.userNotesVi}` : "
       facialContoursEn?: string;
       hairstyleEn?: string;
       skinToneEn?: string;
-    };
+    }>(interaction.output_text);
 
-    if (!parsed.hairstyleEn || !parsed.facialContoursEn) {
+    if (!parsed || !parsed.hairstyleEn || !parsed.facialContoursEn) {
       return fallback;
     }
 
@@ -174,9 +222,9 @@ ${params.userNotesVi ? `Additional user styling note: ${params.userNotesVi}` : "
         ? "adult Vietnamese male commercial presenter"
         : "adult Vietnamese female commercial presenter";
 
-    const summaryVi = `Thần thái: ${parsed.demeanorVi} • Nét mặt: ${parsed.facialContoursVi} • Kiểu tóc: ${parsed.hairstyleVi} • Màu da: ${parsed.skinToneVi}`;
+    const summaryVi = `Thần thái: ${parsed.demeanorVi || "tự nhiên"} • Nét mặt: ${parsed.facialContoursVi || "hài hòa"} • Kiểu tóc: ${parsed.hairstyleVi || "gọn gàng"} • Màu da: ${parsed.skinToneVi || "tự nhiên"}`;
 
-    const fictionalVisualPromptEn = `Fictional ${genderEn} (adult commercial model, NOT a public figure): demeanor ${parsed.demeanorEn}; facial contours ${parsed.facialContoursEn}; hairstyle ${parsed.hairstyleEn}; complexion ${parsed.skinToneEn}`;
+    const fictionalVisualPromptEn = `Fictional ${genderEn} (adult commercial model, NOT a public figure): demeanor ${parsed.demeanorEn || "warm natural poise"}; facial contours ${parsed.facialContoursEn}; hairstyle ${parsed.hairstyleEn}; complexion ${parsed.skinToneEn || "natural healthy skin tone"}`;
 
     return {
       summaryVi,
@@ -248,6 +296,9 @@ export async function getOrCreateCharacterHeadIdentityCutout(
 
   try {
     const fileBuf = fs.readFileSync(characterImagePath);
+    if (!fileBuf || fileBuf.length === 0) {
+      return characterImagePath;
+    }
     const hash = crypto
       .createHash("sha256")
       .update(fileBuf)
@@ -258,10 +309,17 @@ export async function getOrCreateCharacterHeadIdentityCutout(
       return cachedOutPath;
     }
 
-    const meta = await sharp(fileBuf).metadata();
+    // Chuẩn hóa hướng EXIF trước khi đọc kích thước để tránh lệch trục khi gọi sharp.extract
+    const orientedBuf = await sharp(fileBuf).rotate().toBuffer();
+    const meta = await sharp(orientedBuf).metadata();
     const imgW = meta.width || 0;
     const imgH = meta.height || 0;
-    if (imgW < 200 || imgH < 200) {
+    if (
+      !Number.isFinite(imgW) ||
+      !Number.isFinite(imgH) ||
+      imgW < 200 ||
+      imgH < 200
+    ) {
       return characterImagePath;
     }
 
@@ -276,8 +334,7 @@ export async function getOrCreateCharacterHeadIdentityCutout(
           apiKey,
           httpOptions: { apiVersion: "v1beta", timeout: 45_000 },
         });
-        const resizedForVision = await sharp(fileBuf)
-          .rotate()
+        const resizedForVision = await sharp(orientedBuf)
           .resize({ width: 896, height: 896, fit: "inside", withoutEnlargement: true })
           .jpeg({ quality: 88 })
           .toBuffer();
@@ -345,25 +402,37 @@ export async function getOrCreateCharacterHeadIdentityCutout(
           } as never,
         });
 
-        const parsed = JSON.parse(resp.output_text || "{}") as {
+        const parsed = safeParseJsonObject<{
           hasVisibleClothingBelowNeck?: boolean;
           chinTipY?: number;
           headAndHairBox?: { ymin: number; xmin: number; ymax: number; xmax: number };
-        };
+        }>(resp.output_text);
 
-        hasVisibleClothing = Boolean(parsed.hasVisibleClothingBelowNeck);
-        if (parsed.headAndHairBox) {
-          const b = parsed.headAndHairBox;
-          const chinY = typeof parsed.chinTipY === "number" ? parsed.chinTipY : 520;
-          // Bảo vệ tuyệt đối phần cằm: ymax luôn phải thấp hơn đỉnh cằm tối thiểu 35/1000 đơn vị
-          const safeYMax = Math.min(980, Math.max(b.ymax, chinY + 38));
-          const safeYMin = Math.max(0, Math.min(b.ymin, chinY - 250));
-          cropBox = {
-            ymin: safeYMin,
-            xmin: Math.max(0, b.xmin - 15),
-            ymax: safeYMax,
-            xmax: Math.min(1000, b.xmax + 15),
-          };
+        if (parsed) {
+          hasVisibleClothing = Boolean(parsed.hasVisibleClothingBelowNeck);
+          if (isValidNormalizedBox(parsed.headAndHairBox)) {
+            const b = parsed.headAndHairBox;
+            const chinY =
+              typeof parsed.chinTipY === "number" &&
+              Number.isFinite(parsed.chinTipY) &&
+              parsed.chinTipY >= 0 &&
+              parsed.chinTipY <= 1000
+                ? parsed.chinTipY
+                : 520;
+            // Bảo vệ phần cằm: ymax luôn thấp hơn đỉnh cằm tối thiểu 38/1000 đơn vị
+            const safeYMax = Math.min(980, Math.max(b.ymax, chinY + 38));
+            const safeYMin = Math.max(0, Math.min(b.ymin, chinY - 250));
+            const safeXMin = Math.max(0, b.xmin - 15);
+            const safeXMax = Math.min(1000, b.xmax + 15);
+            if (safeYMin < safeYMax && safeXMin < safeXMax) {
+              cropBox = {
+                ymin: safeYMin,
+                xmin: safeXMin,
+                ymax: safeYMax,
+                xmax: safeXMax,
+              };
+            }
+          }
         }
       } catch {
         // Dự phòng bên dưới nếu gọi vision gặp lỗi mạng tạm thời
@@ -384,22 +453,36 @@ export async function getOrCreateCharacterHeadIdentityCutout(
       return characterImagePath;
     }
 
-    const left = Math.max(0, Math.round((cropBox.xmin / 1000) * imgW));
-    const top = Math.max(0, Math.round((cropBox.ymin / 1000) * imgH));
-    const right = Math.min(imgW, Math.round((cropBox.xmax / 1000) * imgW));
-    const bottom = Math.min(imgH, Math.round((cropBox.ymax / 1000) * imgH));
+    const left = Math.max(0, Math.min(imgW - 1, Math.round((cropBox.xmin / 1000) * imgW)));
+    const top = Math.max(0, Math.min(imgH - 1, Math.round((cropBox.ymin / 1000) * imgH)));
+    const right = Math.max(left + 1, Math.min(imgW, Math.round((cropBox.xmax / 1000) * imgW)));
+    const bottom = Math.max(top + 1, Math.min(imgH, Math.round((cropBox.ymax / 1000) * imgH)));
     const width = right - left;
     const height = bottom - top;
 
-    if (width < 180 || height < 180) {
+    if (width < 180 || height < 180 || left + width > imgW || top + height > imgH) {
       return characterImagePath;
     }
 
-    await sharp(fileBuf)
-      .rotate()
-      .extract({ left, top, width, height })
-      .png()
-      .toFile(cachedOutPath);
+    const tmpOutPath = path.join(
+      DIRS.temp,
+      `char_head_id_tmp_${hash}_${process.pid}_${Date.now()}.png`
+    );
+    try {
+      await sharp(orientedBuf)
+        .extract({ left, top, width, height })
+        .png()
+        .toFile(tmpOutPath);
+      fs.renameSync(tmpOutPath, cachedOutPath);
+    } finally {
+      if (fs.existsSync(tmpOutPath)) {
+        try {
+          fs.unlinkSync(tmpOutPath);
+        } catch {
+          // Bỏ qua lỗi dọn tệp tạm
+        }
+      }
+    }
 
     return cachedOutPath;
   } catch {

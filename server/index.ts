@@ -1,4 +1,4 @@
-import express from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
 import fs from "node:fs";
 import path from "node:path";
 import multer from "multer";
@@ -7,6 +7,9 @@ import { GoogleGenAI } from "@google/genai";
 import { v4 as uuidv4 } from "uuid";
 import { DIRS, ROOT_DIR, STORAGE_DIR, ensureStorageDirs, toStoragePublicUrl } from "./paths";
 import {
+  checkDatabaseIntegrity,
+  closeDatabase,
+  configureSecretCipher,
   deleteCharacter,
   deleteLogo,
   deleteOutfit,
@@ -25,6 +28,7 @@ import {
   listProducts,
   listProjects,
   maskSecret,
+  migratePlaintextSecretsToEncrypted,
   saveServerConfig,
   upsertCharacter,
   upsertLogo,
@@ -32,6 +36,28 @@ import {
   upsertProduct,
   upsertProject,
 } from "./db";
+import {
+  decryptSecret,
+  encryptSecret,
+  isEncryptedSecret,
+  redactSecrets,
+} from "./crypto";
+import {
+  authStatusHandler,
+  corsMiddleware,
+  createRateLimiter,
+  createSafeImageFileFilter,
+  initAdminAuth,
+  isAuthRequired,
+  isPublicStoragePathAllowed,
+  loginHandler,
+  logoutHandler,
+  requireAuthMiddleware,
+  resolveSafeStoragePath,
+  sanitizeSvgBuffer,
+  securityHeadersMiddleware,
+  validateImageMagicBytes,
+} from "./middleware/security";
 import { initializeSeedData } from "./seedAssets";
 import {
   DEFAULT_VOICE_ID,
@@ -98,7 +124,21 @@ const upload = multer({
   limits: {
     fileSize: 25 * 1024 * 1024, // 25MB mỗi tệp ảnh hoặc logo
   },
+  fileFilter: createSafeImageFileFilter({ allowSvg: false }),
 });
+
+const uploadWithSvg = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 25 * 1024 * 1024, // 25MB mỗi tệp logo (cho phép SVG đã khử độc)
+  },
+  fileFilter: createSafeImageFileFilter({ allowSvg: true }),
+});
+
+function safeErrorText(err: unknown, fallback: string): string {
+  const msg = err instanceof Error ? err.message : fallback;
+  return redactSecrets(msg || fallback);
+}
 
 function sanitizePastedSecretKey(raw: unknown): string {
   if (typeof raw !== "string") return "";
@@ -166,6 +206,12 @@ async function saveUploadedImageNormalized(
   destDir: string,
   prefix: string
 ): Promise<{ filePath: string; publicUrl: string }> {
+  const detected = validateImageMagicBytes(buffer);
+  if (!detected || detected === "svg") {
+    throw new Error(
+      "Tệp hình ảnh tải lên không hợp lệ hoặc không đúng định dạng (chỉ chấp nhận PNG, JPEG, WebP, GIF thực tế)."
+    );
+  }
   const filePath = path.join(destDir, `${prefix}_${uuidv4().slice(0, 8)}.png`);
   await sharp(buffer).rotate().png().toFile(filePath);
   return {
@@ -174,12 +220,145 @@ async function saveUploadedImageNormalized(
   };
 }
 
+function validateAndSanitizeLogoBuffer(file: Express.Multer.File): Buffer {
+  const detected = validateImageMagicBytes(file.buffer);
+  if (!detected) {
+    throw new Error(
+      "Tệp logo không hợp lệ (chỉ chấp nhận PNG, SVG, WebP, JPG, GIF đúng nội dung thực tế)."
+    );
+  }
+  return detected === "svg" ? sanitizeSvgBuffer(file.buffer) : file.buffer;
+}
+
 export async function createAppServer() {
+  // Kích hoạt mã hóa AES-256-GCM cho khóa API lưu trong SQLite (tự động chuyển đổi khóa plaintext cũ mà không làm mất dữ liệu)
+  configureSecretCipher({
+    encrypt: encryptSecret,
+    decrypt: decryptSecret,
+    isEncrypted: isEncryptedSecret,
+  });
+  const migratedSecrets = migratePlaintextSecretsToEncrypted();
+  if (migratedSecrets > 0) {
+    console.log(
+      `[Bảo mật] Đã tự động mã hóa AES-256-GCM cho ${migratedSecrets} khóa API trong cơ sở dữ liệu.`
+    );
+  }
+
+  initAdminAuth();
   await initializeSeedData();
 
+  const recoveredJobs = jobQueueManager.recoverStalledProjectsOnStartup();
+  if (recoveredJobs > 0) {
+    console.log(
+      `[Hàng đợi] Đã phục hồi an toàn ${recoveredJobs} dự án bị gián đoạn từ phiên trước.`
+    );
+  }
+  const cleanedTemp = jobQueueManager.cleanupStaleTempFiles(24);
+  if (cleanedTemp > 0) {
+    console.log(`[Hệ thống] Đã dọn dẹp ${cleanedTemp} tệp tạm quá hạn (>24h).`);
+  }
+
   const app = express();
+  app.disable("x-powered-by");
+  if (process.env.TRUST_PROXY === "1" || process.env.TRUST_PROXY === "true") {
+    app.set("trust proxy", 1);
+  }
+
+  app.use(securityHeadersMiddleware);
+  app.use(corsMiddleware);
   app.use(express.json({ limit: "15mb" }));
-  app.use("/storage", express.static(STORAGE_DIR));
+
+  // Giới hạn tốc độ yêu cầu theo từng nhóm endpoint
+  const generalApiLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 180,
+    keyPrefix: "api-general",
+    messageVi: "Bạn đã gửi quá nhiều yêu cầu. Vui lòng thử lại sau ít phút.",
+  });
+  const aiGenerationLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 30,
+    keyPrefix: "api-ai",
+    messageVi: "Quá nhiều yêu cầu tạo AI liên tiếp. Vui lòng chờ một lát trước khi thử lại.",
+  });
+  const keyTestLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 15,
+    keyPrefix: "api-keytest",
+    messageVi: "Bạn đã kiểm tra khóa API quá nhiều lần trong 1 phút. Vui lòng chờ giây lát.",
+  });
+
+  // Tuyến kiểm tra sức khỏe hệ thống (không yêu cầu đăng nhập, không lộ bí mật)
+  app.get("/api/health", (_req, res) => {
+    const dbCheck = checkDatabaseIntegrity();
+    const queue = jobQueueManager.getQueueSnapshot();
+    const authRequired = isAuthRequired();
+    const authMode = authRequired
+      ? "single-admin-password"
+      : process.env.NODE_ENV === "production"
+      ? "production-loopback-or-token"
+      : "local-loopback-only";
+    const ok = dbCheck.ok;
+    res.status(ok ? 200 : 503).json({
+      status: ok ? "ok" : "degraded",
+      uptimeSec: Math.round(process.uptime()),
+      nodeEnv: process.env.NODE_ENV || "development",
+      authRequired,
+      authMode,
+      db: {
+        ok: dbCheck.ok,
+        journalMode: dbCheck.journalMode,
+      },
+      queue,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Tuyến xác thực Single Admin
+  app.get("/api/auth/status", authStatusHandler);
+  app.post("/api/auth/login", loginHandler);
+  app.post("/api/auth/logout", logoutHandler);
+
+  // Bảo vệ TOÀN BỘ tuyến /api còn lại bằng xác thực + giới hạn tốc độ
+  app.use("/api", generalApiLimiter, requireAuthMiddleware);
+  app.use("/api/settings/test-gemini", keyTestLimiter);
+  app.use("/api/settings/test-vieneu", keyTestLimiter);
+  app.use("/api/settings/test-kling", keyTestLimiter);
+  app.use("/api/ai", aiGenerationLimiter);
+  app.use("/api/tts/preview", aiGenerationLimiter);
+
+  // Phục vụ tệp /storage THEO DANH SÁCH TRẮNG CHẶT CHẼ (CHẶN TUYỆT ĐỐI db, .secrets, backups, temp, *.sqlite*, *.key, *.env!)
+  app.get("/storage/{*relPath}", (req, res) => {
+    const rawParam = (req.params as Record<string, string | string[]>).relPath;
+    const relPath = Array.isArray(rawParam) ? rawParam.join("/") : String(rawParam || "");
+
+    if (!isPublicStoragePathAllowed(relPath)) {
+      res.status(403).json({ error: "Không có quyền truy cập tài nguyên này." });
+      return;
+    }
+
+    const safeAbsPath = resolveSafeStoragePath(STORAGE_DIR, relPath);
+    if (!safeAbsPath) {
+      res.status(400).json({ error: "Đường dẫn tài nguyên không hợp lệ." });
+      return;
+    }
+
+    if (!fs.existsSync(safeAbsPath) || !fs.statSync(safeAbsPath).isFile()) {
+      res.status(404).json({ error: "Không tìm thấy tệp tài nguyên." });
+      return;
+    }
+
+    // Nếu là tệp SVG, cô lập sandbox CSP để ngăn mọi mã script nếu được mở trực tiếp
+    if (safeAbsPath.toLowerCase().endsWith(".svg")) {
+      res.setHeader(
+        "Content-Security-Policy",
+        "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox"
+      );
+      res.setHeader("Content-Type", "image/svg+xml");
+    }
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.sendFile(safeAbsPath);
+  });
 
   // 1. Dữ liệu khởi tạo tổng hợp cho toàn bộ ứng dụng
   app.get("/api/bootstrap", (_req, res) => {
@@ -333,14 +512,15 @@ export async function createAppServer() {
   });
 
   // 4. Kho Bảo Toàn Logo Tuyệt Đối (Mục VI)
-  app.post("/api/logos", upload.single("logo"), async (req, res) => {
+  app.post("/api/logos", uploadWithSvg.single("logo"), async (req, res) => {
     try {
       if (!req.file) {
         res.status(400).json({ error: "Vui lòng chọn tệp logo gốc (PNG trong suốt, SVG, WebP, JPG)." });
         return;
       }
+      const safeLogoBuffer = validateAndSanitizeLogoBuffer(req.file);
       const logo = await registerOriginalLogo({
-        fileBuffer: req.file.buffer,
+        fileBuffer: safeLogoBuffer,
         originalFilename: req.file.originalname,
         mimeType: req.file.mimetype,
         name: String(req.body.name || req.file.originalname),
@@ -351,7 +531,7 @@ export async function createAppServer() {
       res.json({ logo });
     } catch (err) {
       res.status(400).json({
-        error: err instanceof Error ? err.message : "Tệp logo không hợp lệ.",
+        error: safeErrorText(err, "Tệp logo không hợp lệ."),
       });
     }
   });
@@ -482,6 +662,11 @@ export async function createAppServer() {
         res.status(400).json({ error: "Vui lòng chọn tệp ảnh sản phẩm để nhận dạng." });
         return;
       }
+      const detected = validateImageMagicBytes(req.file.buffer);
+      if (!detected || detected === "svg") {
+        res.status(400).json({ error: "Tệp ảnh sản phẩm không hợp lệ (chỉ hỗ trợ PNG, JPEG, WebP, GIF)." });
+        return;
+      }
       const recognition = await recognizeProductFromImageBuffer(
         req.file.buffer,
         req.file.mimetype,
@@ -490,7 +675,7 @@ export async function createAppServer() {
       res.json({ recognition });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : "Không thể nhận dạng ảnh sản phẩm.",
+        error: safeErrorText(err, "Không thể nhận dạng ảnh sản phẩm."),
       });
     }
   });
@@ -891,7 +1076,7 @@ export async function createAppServer() {
   });
 
   // Nút chính Mục XIV: TẠO VIDEO QUẢNG CÁO NGAY (Chế độ nhanh 6 bước gọn lẹ)
-  const quickUpload = upload.fields([
+  const quickUpload = uploadWithSvg.fields([
     { name: "productImage", maxCount: 1 },
     { name: "logoFile", maxCount: 1 },
   ]);
@@ -903,8 +1088,9 @@ export async function createAppServer() {
 
       let logoId = String(req.body.logoId || "").trim();
       if (files.logoFile?.[0]) {
+        const safeLogoBuf = validateAndSanitizeLogoBuffer(files.logoFile[0]);
         const registeredLogo = await registerOriginalLogo({
-          fileBuffer: files.logoFile[0].buffer,
+          fileBuffer: safeLogoBuf,
           originalFilename: files.logoFile[0].originalname,
           mimeType: files.logoFile[0].mimetype,
           name: `Logo ${req.body.brandName || files.logoFile[0].originalname}`,
@@ -1178,7 +1364,7 @@ export async function createAppServer() {
           if (product) {
             sc.aiVideoPrompt = buildSceneVideoPrompt({
               sceneVisualVi: sc.visualDescriptionVi,
-              sceneActionEn: sc.visualDescriptionVi,
+              sceneActionEn: "",
               narrationText: sc.narrationText,
               character,
               outfit,
@@ -1231,7 +1417,7 @@ export async function createAppServer() {
         const isFashion = isWearableFashionProduct(product);
         sc.aiVideoPrompt = buildSceneVideoPrompt({
           sceneVisualVi: sc.visualDescriptionVi,
-          sceneActionEn: sc.visualDescriptionVi,
+          sceneActionEn: "",
           narrationText: sc.narrationText,
           character: getCharacterById(project.characterId),
           outfit: isFashion ? null : getOutfitById(project.outfitId),
@@ -1299,7 +1485,7 @@ export async function createAppServer() {
           for (const sc of project.scenes) {
             sc.aiVideoPrompt = buildSceneVideoPrompt({
               sceneVisualVi: sc.visualDescriptionVi,
-              sceneActionEn: sc.visualDescriptionVi,
+              sceneActionEn: "",
               narrationText: sc.narrationText,
               character,
               outfit,
@@ -1569,7 +1755,23 @@ export async function createAppServer() {
     }
   });
 
+  // Bộ xử lý lỗi toàn cục cho API (tránh lộ stack trace / khóa API, xử lý lỗi multer rõ ràng)
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    if (err && typeof err === "object" && "code" in err && (err as { code?: string }).code === "LIMIT_FILE_SIZE") {
+      res.status(413).json({ error: "Dung lượng tệp tải lên vượt quá giới hạn tối đa 25MB." });
+      return;
+    }
+    res.status(400).json({
+      error: safeErrorText(err, "Yêu cầu không hợp lệ hoặc xảy ra lỗi xử lý máy chủ."),
+    });
+  });
+
   // Tích hợp giao diện người dùng (Vite trong chế độ phát triển hoặc tệp tĩnh đã đóng gói)
+  let viteCloseFn: (() => Promise<void>) | null = null;
   const distClientDir = path.join(ROOT_DIR, "dist", "client");
   if (process.env.NODE_ENV === "production" && fs.existsSync(distClientDir)) {
     app.use(express.static(distClientDir));
@@ -1582,25 +1784,77 @@ export async function createAppServer() {
       server: { middlewareMode: true },
       appType: "spa",
     });
+    viteCloseFn = () => vite.close();
     app.use(vite.middlewares);
   }
 
+  // Gắn hook đóng Vite gọn gàng khi shutdown
+  app.locals.closeVite = viteCloseFn;
   return app;
 }
 
-if (import.meta.url === `file:///${process.argv[1].replace(/\\/g, "/")}` || process.argv[1]?.endsWith("server\\index.ts") || process.argv[1]?.endsWith("server/index.ts")) {
+const isEntrypoint =
+  Boolean(process.argv[1]) &&
+  (import.meta.url === `file:///${process.argv[1].replace(/\\/g, "/")}` ||
+    process.argv[1].endsWith("server\\index.ts") ||
+    process.argv[1].endsWith("server/index.ts"));
+
+if (isEntrypoint) {
   const port = Number(process.env.PORT) || 3000;
   createAppServer()
     .then((app) => {
-      app.listen(port, () => {
+      const server = app.listen(port, () => {
         console.log(`\n========================================================`);
         console.log(`  AI VIDEO ADS VIỆT NAM đang hoạt động tại:`);
         console.log(`  http://localhost:${port}`);
+        console.log(`  Bảo mật: /storage allowlist • Mã hóa khóa AES-256-GCM`);
+        console.log(`  Chế độ xác thực: ${isAuthRequired() ? "Single Admin (ADMIN_PASSWORD)" : "Chỉ cục bộ (Loopback) / ADMIN_API_TOKEN"}`);
         console.log(`========================================================\n`);
+      });
+
+      let shuttingDown = false;
+      const gracefulShutdown = async (signal: string) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.log(`\n[Shutdown] Nhận tín hiệu ${signal}, đang dừng máy chủ an toàn...`);
+        jobQueueManager.beginShutdown();
+
+        const forceExitTimer = setTimeout(() => {
+          console.error("[Shutdown] Quá thời gian chờ đóng kết nối, thoát cưỡng bức.");
+          closeDatabase();
+          process.exit(1);
+        }, 12_000);
+        forceExitTimer.unref();
+
+        server.close(async () => {
+          try {
+            if (typeof app.locals.closeVite === "function") {
+              await app.locals.closeVite();
+            }
+          } catch {
+            // ignore vite close errors
+          }
+          closeDatabase();
+          clearTimeout(forceExitTimer);
+          console.log("[Shutdown] Đã đóng HTTP server và SQLite an toàn.");
+          process.exit(0);
+        });
+      };
+
+      process.on("SIGINT", () => void gracefulShutdown("SIGINT"));
+      process.on("SIGTERM", () => void gracefulShutdown("SIGTERM"));
+      process.on("unhandledRejection", (reason) => {
+        console.error("[Lỗi bất đồng bộ chưa xử lý]", safeErrorText(reason, "unknown"));
+      });
+      process.on("uncaughtException", (err) => {
+        console.error("[Ngoại lệ nghiêm trọng]", safeErrorText(err, "unknown"));
       });
     })
     .catch((err) => {
-      console.error("Lỗi khởi động máy chủ AI VIDEO ADS VIỆT NAM:", err);
+      console.error(
+        "Lỗi khởi động máy chủ AI VIDEO ADS VIỆT NAM:",
+        safeErrorText(err, "unknown")
+      );
       process.exit(1);
     });
 }

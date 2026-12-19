@@ -241,8 +241,11 @@ export const HistoryAndEditorView: React.FC<HistoryAndEditorViewProps> = ({
         recomposeNow: false,
       });
       await onRefresh();
-    } catch {
-      // Giữ trạng thái bật/tắt tức thời trên khung xem trước
+    } catch (err) {
+      setSubtitlesEnabledEdit(!nextEnabled);
+      setStatusNotice(
+        `Lỗi lưu cài đặt phụ đề: ${err instanceof Error ? err.message : "Vui lòng thử lại."}`
+      );
     }
   };
 
@@ -361,8 +364,20 @@ export const HistoryAndEditorView: React.FC<HistoryAndEditorViewProps> = ({
                       title="Xóa dự án"
                       onClick={async (e) => {
                         e.stopPropagation();
-                        await api.deleteProject(prj.id);
-                        await onRefresh();
+                        if (!window.confirm(`Bạn chắc chắn muốn xóa dự án "${prj.title}"?`)) {
+                          return;
+                        }
+                        try {
+                          await api.deleteProject(prj.id);
+                          if (selectedProjectId === prj.id) {
+                            onSelectProject(null);
+                          }
+                          await onRefresh();
+                        } catch (err) {
+                          setStatusNotice(
+                            `Lỗi xóa dự án: ${err instanceof Error ? err.message : "Không thể xóa."}`
+                          );
+                        }
                       }}
                       className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 cursor-pointer"
                     >
@@ -418,16 +433,24 @@ export const HistoryAndEditorView: React.FC<HistoryAndEditorViewProps> = ({
                     <select
                       value={videoProviderEdit}
                       onChange={async (e) => {
+                        const prevProv = videoProviderEdit;
                         const nextProv = e.target.value as VideoProviderId;
                         setVideoProviderEdit(nextProv);
-                        await api.updateProjectEditor(activeProject.id, {
-                          videoProvider: nextProv,
-                          recomposeNow: false,
-                        });
-                        await onRefresh();
+                        try {
+                          await api.updateProjectEditor(activeProject.id, {
+                            videoProvider: nextProv,
+                            recomposeNow: false,
+                          });
+                          await onRefresh();
+                        } catch (err) {
+                          setVideoProviderEdit(prevProv);
+                          setStatusNotice(
+                            `Lỗi đổi mô hình AI: ${err instanceof Error ? err.message : "Vui lòng thử lại."}`
+                          );
+                        }
                       }}
                       title="Chọn mô hình AI tạo cảnh video cho dự án này"
-                      className="px-3 py-2 rounded-xl bg-slate-950 border border-amber-500/45 text-xs text-amber-200 font-bold cursor-pointer"
+                      className="w-full sm:w-auto max-w-full px-3 py-2 rounded-xl bg-slate-950 border border-amber-500/45 text-xs text-amber-200 font-bold cursor-pointer"
                     >
                       <option value="gemini-omni">
                         Mô hình: Google Gemini Omni 1.2
@@ -439,13 +462,21 @@ export const HistoryAndEditorView: React.FC<HistoryAndEditorViewProps> = ({
 
                     <button
                       type="button"
+                      disabled={isJobRunning}
                       onClick={async () => {
-                        await api.retryProject(activeProject.id, {
-                          videoProvider: videoProviderEdit,
-                        });
-                        await onRefresh();
+                        try {
+                          await api.retryProject(activeProject.id, {
+                            videoProvider: videoProviderEdit,
+                          });
+                          setStatusNotice("Đã đưa dự án vào hàng đợi xử lý!");
+                          await onRefresh();
+                        } catch (err) {
+                          setStatusNotice(
+                            `Lỗi chạy tác vụ: ${err instanceof Error ? err.message : "Vui lòng thử lại."}`
+                          );
+                        }
                       }}
-                      className="flex-1 sm:flex-initial justify-center px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs flex items-center gap-1.5 cursor-pointer"
+                      className="flex-1 sm:flex-initial justify-center px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-extrabold text-xs flex items-center gap-1.5 cursor-pointer"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                       <span>
@@ -493,7 +524,13 @@ export const HistoryAndEditorView: React.FC<HistoryAndEditorViewProps> = ({
                 )}
 
                 {statusNotice && (
-                  <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-xs text-emerald-200">
+                  <div
+                    className={`p-3 rounded-xl border text-xs ${
+                      /^(Lỗi|Chưa thể|Không thể)/i.test(statusNotice)
+                        ? "bg-rose-500/15 border-rose-500/40 text-rose-200"
+                        : "bg-emerald-500/15 border-emerald-500/35 text-emerald-200"
+                    }`}
+                  >
                     {statusNotice}
                   </div>
                 )}
@@ -876,16 +913,24 @@ export const HistoryAndEditorView: React.FC<HistoryAndEditorViewProps> = ({
 
                         <button
                           type="button"
+                          disabled={isJobRunning}
                           onClick={async () => {
-                            await api.regenerateScene(activeProject.id, sc.id, {
-                              narrationText: sc.narrationText,
-                              visualDescriptionVi: sc.visualDescriptionVi,
-                              cameraAngle: sc.cameraAngle,
-                              visualEffect: sc.visualEffect,
-                            });
-                            await onRefresh();
+                            try {
+                              await api.regenerateScene(activeProject.id, sc.id, {
+                                narrationText: sc.narrationText,
+                                visualDescriptionVi: sc.visualDescriptionVi,
+                                cameraAngle: sc.cameraAngle,
+                                visualEffect: sc.visualEffect,
+                              });
+                              setStatusNotice(`Đã xếp hàng tạo lại riêng ${sc.title}!`);
+                              await onRefresh();
+                            } catch (err) {
+                              setStatusNotice(
+                                `Lỗi tạo lại phân cảnh: ${err instanceof Error ? err.message : "Vui lòng thử lại."}`
+                              );
+                            }
                           }}
-                          className="px-3 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500 text-purple-200 hover:text-white font-bold text-[11px] flex items-center gap-1 transition cursor-pointer"
+                          className="px-3 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500 disabled:opacity-50 disabled:cursor-not-allowed text-purple-200 hover:text-white font-bold text-[11px] flex items-center gap-1 transition cursor-pointer"
                         >
                           <RefreshCw className="w-3 h-3" />
                           <span>Tạo lại riêng cảnh này</span>

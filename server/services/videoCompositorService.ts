@@ -26,8 +26,68 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+const FFMPEG_RENDER_TIMEOUT_MS = 180_000;
+const FFMPEG_RENDER_MAX_BUFFER = 15 * 1024 * 1024;
+const FFPROBE_TIMEOUT_MS = 15_000;
+const FFPROBE_MAX_BUFFER = 5 * 1024 * 1024;
+
+function clampFinite(val: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
+function clampEvenInt(val: unknown, min: number, max: number, fallback: number): number {
+  let n = Math.round(clampFinite(val, min, max, fallback));
+  if (n % 2 !== 0) {
+    n = n + 1 <= max ? n + 1 : n - 1;
+  }
+  return Math.min(max, Math.max(min, n));
+}
+
+function sanitizeHexColor(val: unknown, fallback: string): string {
+  return typeof val === "string" && /^#[0-9a-fA-F]{6}$/.test(val.trim())
+    ? val.trim()
+    : fallback;
+}
+
+function sanitizeFileToken(val: unknown, fallback: string): string {
+  if (typeof val !== "string") return fallback;
+  const cleaned = val.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+  return cleaned || fallback;
+}
+
+function verifyPathInsideDir(targetPath: string, allowedDir: string): boolean {
+  if (!targetPath || !allowedDir) return false;
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedDir = path.resolve(allowedDir);
+  const rel = path.relative(resolvedDir, resolvedTarget);
+  return rel.length > 0 && !/^\.\.(?:[\\/]|$)/.test(rel) && !path.isAbsolute(rel);
+}
+
+function safeUnlinkInsideDir(targetPath: string, allowedDirs: string[]): boolean {
+  if (!targetPath) return false;
+  const allowed = allowedDirs.some((dir) => verifyPathInsideDir(targetPath, dir));
+  if (!allowed) return false;
+  try {
+    if (!fs.existsSync(targetPath)) return false;
+    const stat = fs.lstatSync(targetPath);
+    if (stat.isDirectory()) return false;
+    fs.unlinkSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function stripInvalidXmlChars(str: string): string {
+  // Loại bỏ ký tự điều khiển không hợp lệ trong XML 1.0 (ngăn lỗi parser librsvg/libxml2)
+  // eslint-disable-next-line no-control-regex
+  return String(str ?? "").replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "");
+}
+
 function escapeXml(str: string): string {
-  return str
+  return stripInvalidXmlChars(str)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -43,15 +103,19 @@ export async function probeMediaDurationSec(filePath: string): Promise<number> {
   const probeBin = ffprobeStatic?.path;
   if (!probeBin || !fs.existsSync(filePath)) return 0;
   try {
-    const { stdout } = await execFileAsync(probeBin, [
-      "-v",
-      "error",
-      "-show_entries",
-      "format=duration",
-      "-of",
-      "default=noprint_wrappers=1:nokey=1",
-      filePath,
-    ]);
+    const { stdout } = await execFileAsync(
+      probeBin,
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        filePath,
+      ],
+      { timeout: FFPROBE_TIMEOUT_MS, maxBuffer: FFPROBE_MAX_BUFFER }
+    );
     const val = parseFloat(stdout.trim());
     return Number.isFinite(val) && val > 0 ? val : 0;
   } catch {
@@ -63,20 +127,117 @@ export async function probeHasAudioStream(filePath: string): Promise<boolean> {
   const probeBin = ffprobeStatic?.path;
   if (!probeBin || !fs.existsSync(filePath)) return false;
   try {
-    const { stdout } = await execFileAsync(probeBin, [
-      "-v",
-      "error",
-      "-select_streams",
-      "a",
-      "-show_entries",
-      "stream=index",
-      "-of",
-      "csv=p=0",
-      filePath,
-    ]);
+    const { stdout } = await execFileAsync(
+      probeBin,
+      [
+        "-v",
+        "error",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=index",
+        "-of",
+        "csv=p=0",
+        filePath,
+      ],
+      { timeout: FFPROBE_TIMEOUT_MS, maxBuffer: FFPROBE_MAX_BUFFER }
+    );
     return stdout.trim().length > 0;
   } catch {
     return false;
+  }
+}
+
+interface OutputVideoHealth {
+  valid: boolean;
+  sizeBytes: number;
+  durationSec: number;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  width: number;
+  height: number;
+  error?: string;
+}
+
+async function probeOutputVideoHealth(filePath: string): Promise<OutputVideoHealth> {
+  const empty: OutputVideoHealth = {
+    valid: false,
+    sizeBytes: 0,
+    durationSec: 0,
+    hasVideo: false,
+    hasAudio: false,
+    width: 0,
+    height: 0,
+  };
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { ...empty, error: "Tệp video xuất ra không tồn tại." };
+  }
+  const sizeBytes = fs.statSync(filePath).size;
+  if (sizeBytes <= 0) {
+    return { ...empty, error: "Tệp video xuất ra rỗng (0 byte)." };
+  }
+  const probeBin = ffprobeStatic?.path;
+  if (!probeBin) {
+    return { ...empty, sizeBytes, error: "Không tìm thấy công cụ kiểm tra ffprobe trên máy chủ." };
+  }
+  try {
+    const { stdout } = await execFileAsync(
+      probeBin,
+      [
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        filePath,
+      ],
+      { timeout: FFPROBE_TIMEOUT_MS, maxBuffer: FFPROBE_MAX_BUFFER }
+    );
+    const parsed = JSON.parse(stdout || "{}") as {
+      format?: { duration?: string };
+      streams?: Array<{
+        codec_type?: string;
+        width?: number;
+        height?: number;
+        duration?: string;
+      }>;
+    };
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const videoStream = streams.find((s) => s.codec_type === "video");
+    const hasAudio = streams.some((s) => s.codec_type === "audio");
+    const hasVideo = Boolean(videoStream);
+    const width = Number(videoStream?.width || 0);
+    const height = Number(videoStream?.height || 0);
+    const formatDur = parseFloat(parsed.format?.duration || "0");
+    const streamDur = parseFloat(videoStream?.duration || "0");
+    const durationSec = Math.max(
+      Number.isFinite(formatDur) ? formatDur : 0,
+      Number.isFinite(streamDur) ? streamDur : 0
+    );
+    const valid = hasVideo && width > 0 && height > 0 && durationSec > 0.3;
+    return {
+      valid,
+      sizeBytes,
+      durationSec,
+      hasVideo,
+      hasAudio,
+      width,
+      height,
+      error: valid
+        ? undefined
+        : `Video đầu ra không hợp lệ (hasVideo=${hasVideo}, kích thước=${width}×${height}, thời lượng=${durationSec.toFixed(
+            2
+          )}s).`,
+    };
+  } catch (err) {
+    return {
+      ...empty,
+      sizeBytes,
+      error: `Không thể đọc cấu trúc MP4 đầu ra bằng ffprobe: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    };
   }
 }
 
@@ -90,18 +251,22 @@ export async function extractSceneContinuityFramePng(
 ): Promise<boolean> {
   if (!ffmpegPath || !videoPath || !fs.existsSync(videoPath)) return false;
   try {
-    await execFileAsync(ffmpegPath, [
-      "-y",
-      "-ss",
-      "0.80",
-      "-i",
-      videoPath,
-      "-frames:v",
-      "1",
-      "-update",
-      "1",
-      outPngPath,
-    ]);
+    await execFileAsync(
+      ffmpegPath,
+      [
+        "-y",
+        "-ss",
+        "0.80",
+        "-i",
+        videoPath,
+        "-frames:v",
+        "1",
+        "-update",
+        "1",
+        outPngPath,
+      ],
+      { timeout: FFMPEG_RENDER_TIMEOUT_MS, maxBuffer: FFMPEG_RENDER_MAX_BUFFER }
+    );
     return fs.existsSync(outPngPath) && fs.statSync(outPngPath).size > 500;
   } catch {
     return false;
@@ -118,27 +283,32 @@ export async function fitSceneVoiceAudioToDuration(
 ): Promise<string> {
   if (!ffmpegPath || !fs.existsSync(rawVoiceWavPath)) return rawVoiceWavPath;
   const actualDur = await probeMediaDurationSec(rawVoiceWavPath);
-  const safeBudget = Math.max(1.2, targetSceneDurationSec - 0.14);
+  const safeTargetDur = clampFinite(targetSceneDurationSec, 1, 300, 5);
+  const safeBudget = Math.max(1.2, safeTargetDur - 0.14);
   if (actualDur <= 0 || actualDur <= safeBudget) {
     return rawVoiceWavPath;
   }
 
-  const ratio = Math.min(1.38, Math.max(1.02, actualDur / safeBudget));
+  const ratio = clampFinite(actualDur / safeBudget, 1.02, 1.38, 1.02);
   const fittedPath = rawVoiceWavPath.replace(/\.wav$/i, "_fitted.wav");
-  await execFileAsync(ffmpegPath, [
-    "-y",
-    "-i",
-    rawVoiceWavPath,
-    "-af",
-    `atempo=${ratio.toFixed(4)},aresample=44100`,
-    "-ar",
-    "44100",
-    "-ac",
-    "2",
-    "-c:a",
-    "pcm_s16le",
-    fittedPath,
-  ]);
+  await execFileAsync(
+    ffmpegPath,
+    [
+      "-y",
+      "-i",
+      rawVoiceWavPath,
+      "-af",
+      `atempo=${ratio.toFixed(4)},aresample=44100`,
+      "-ar",
+      "44100",
+      "-ac",
+      "2",
+      "-c:a",
+      "pcm_s16le",
+      fittedPath,
+    ],
+    { timeout: FFMPEG_RENDER_TIMEOUT_MS, maxBuffer: FFMPEG_RENDER_MAX_BUFFER }
+  );
   return fittedPath;
 }
 
@@ -153,11 +323,19 @@ export async function assemblePerSceneAlignedVoiceTrack(params: {
 }): Promise<{ audioPath: string; audioUrl: string }> {
   if (!ffmpegPath) throw new Error("Không tìm thấy FFmpeg trên máy chủ.");
 
-  const totalDur = params.scenes.reduce((acc, s) => {
-    const start = Math.max(0, s.trimStartSec || 0);
-    const end = s.trimEndSec > start ? s.trimEndSec : s.durationSec;
-    return acc + Math.max(1, end - start);
-  }, 0);
+  const safeProjectId = sanitizeFileToken(params.projectId, "prj");
+  const totalDur = clampFinite(
+    params.scenes.reduce((acc, s) => {
+      const start = clampFinite(s.trimStartSec, 0, 600, 0);
+      const dur = clampFinite(s.durationSec, 1, 300, 5);
+      const rawEnd = Number(s.trimEndSec);
+      const end = Number.isFinite(rawEnd) && rawEnd > start ? Math.min(rawEnd, 600) : start + dur;
+      return acc + Math.max(1, end - start);
+    }, 0),
+    1,
+    600,
+    5
+  );
 
   const inputArgs: string[] = [
     "-y",
@@ -173,9 +351,11 @@ export async function assemblePerSceneAlignedVoiceTrack(params: {
   let nextIdx = 1;
 
   for (const sc of params.scenes) {
-    const start = Math.max(0, sc.trimStartSec || 0);
-    const end = sc.trimEndSec > start ? sc.trimEndSec : sc.durationSec;
-    const effDur = Math.max(1, end - start);
+    const start = clampFinite(sc.trimStartSec, 0, 600, 0);
+    const dur = clampFinite(sc.durationSec, 1, 300, 5);
+    const rawEnd = Number(sc.trimEndSec);
+    const end = Number.isFinite(rawEnd) && rawEnd > start ? Math.min(rawEnd, 600) : start + dur;
+    const effDur = clampFinite(end - start, 1, 300, 5);
 
     if (sc.voiceClipPath && fs.existsSync(sc.voiceClipPath)) {
       inputArgs.push("-i", sc.voiceClipPath);
@@ -194,38 +374,46 @@ export async function assemblePerSceneAlignedVoiceTrack(params: {
 
   const outWavPath = path.join(
     DIRS.generatedVoices,
-    `aligned_master_${params.projectId}_${uuidv4().slice(0, 8)}.wav`
+    `aligned_master_${safeProjectId}_${uuidv4().slice(0, 8)}.wav`
   );
 
   if (mixLabels.length === 1) {
-    await execFileAsync(ffmpegPath, [
-      ...inputArgs,
-      "-t",
-      totalDur.toFixed(2),
-      "-c:a",
-      "pcm_s16le",
-      outWavPath,
-    ]);
+    await execFileAsync(
+      ffmpegPath,
+      [
+        ...inputArgs,
+        "-t",
+        totalDur.toFixed(2),
+        "-c:a",
+        "pcm_s16le",
+        outWavPath,
+      ],
+      { timeout: FFMPEG_RENDER_TIMEOUT_MS, maxBuffer: FFMPEG_RENDER_MAX_BUFFER }
+    );
   } else {
     filterParts.push(
       `${mixLabels.join("")}amix=inputs=${mixLabels.length}:duration=first:normalize=0[outa]`
     );
-    await execFileAsync(ffmpegPath, [
-      ...inputArgs,
-      "-filter_complex",
-      filterParts.join(";"),
-      "-map",
-      "[outa]",
-      "-t",
-      totalDur.toFixed(2),
-      "-ar",
-      "44100",
-      "-ac",
-      "2",
-      "-c:a",
-      "pcm_s16le",
-      outWavPath,
-    ]);
+    await execFileAsync(
+      ffmpegPath,
+      [
+        ...inputArgs,
+        "-filter_complex",
+        filterParts.join(";"),
+        "-map",
+        "[outa]",
+        "-t",
+        totalDur.toFixed(2),
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-c:a",
+        "pcm_s16le",
+        outWavPath,
+      ],
+      { timeout: FFMPEG_RENDER_TIMEOUT_MS, maxBuffer: FFMPEG_RENDER_MAX_BUFFER }
+    );
   }
 
   return {
@@ -287,10 +475,9 @@ function computeBannerLayoutMetrics(
   const barW = Math.min(width - 64, isPortrait ? 996 : 1320);
 
   // Cỡ chữ thông tin liên hệ lớn, đậm, rõ nét chuẩn TVC (mặc định 44px khung dọc / 38px khung ngang)
-  const requestedContactFont =
-    Number(banner.contactFontSize) || (isPortrait ? 44 : 38);
-  let contactFontPx = Math.max(28, Math.min(64, requestedContactFont));
-  const rawContact = (banner.contactText || "").trim().slice(0, 96);
+  const defaultContactFont = isPortrait ? 44 : 38;
+  let contactFontPx = Math.round(clampFinite(banner.contactFontSize, 28, 64, defaultContactFont));
+  const rawContact = stripInvalidXmlChars(banner.contactText || "").trim().slice(0, 96);
 
   const calcMaxChars = (fontPx: number) =>
     Math.max(16, Math.floor((barW - 64) / (fontPx * 0.56)));
@@ -320,7 +507,7 @@ function computeBannerLayoutMetrics(
   const barX = Math.round((width - barW) / 2);
   const barY = showContact ? height - bottomMargin - barH : height;
 
-  const ctaTextClean = (banner.ctaButtonText || "").trim().slice(0, 38);
+  const ctaTextClean = stripInvalidXmlChars(banner.ctaButtonText || "").trim().slice(0, 38);
   const ctaFontPx = isPortrait ? 36 : 32;
   const estimatedCtaW = Math.round(ctaTextClean.length * ctaFontPx * 0.58 + 96);
   const btnW = Math.min(
@@ -376,42 +563,46 @@ async function renderSubtitleOverlayPng(params: {
   bannerTopY?: number;
   outPngPath: string;
 }): Promise<void> {
-  const isPortrait = params.height >= params.width;
+  const safeWidth = clampEvenInt(params.width, 128, 3840, 1080);
+  const safeHeight = clampEvenInt(params.height, 128, 3840, 1920);
+  const isPortrait = safeHeight >= safeWidth;
   const maxChars = isPortrait ? 30 : 52;
-  const lines = wrapVietnameseText(params.text, maxChars);
+  const lines = wrapVietnameseText(stripInvalidXmlChars(params.text), maxChars);
 
-  const fontPx = Math.max(24, Math.min(68, params.fontSize || (isPortrait ? 40 : 36)));
+  const fontPx = Math.round(
+    clampFinite(params.fontSize, 24, 68, isPortrait ? 40 : 36)
+  );
   const lineHeight = Math.round(fontPx * 1.38);
   const boxPadX = 36;
   const boxPadY = 20;
   const boxHeight = lines.length * lineHeight + boxPadY * 2;
   const boxWidth = Math.min(
-    params.width - 88,
-    Math.round(params.width * (isPortrait ? 0.9 : 0.78))
+    safeWidth - 88,
+    Math.round(safeWidth * (isPortrait ? 0.9 : 0.78))
   );
-  const boxX = Math.round((params.width - boxWidth) / 2);
+  const boxX = Math.round((safeWidth - boxWidth) / 2);
 
   const defaultBottomY =
-    params.height - Math.round(params.height * (isPortrait ? 0.12 : 0.1));
+    safeHeight - Math.round(safeHeight * (isPortrait ? 0.12 : 0.1));
   const safeBannerBottomY =
     params.hasBottomBanner && params.bannerTopY !== undefined
-      ? params.bannerTopY - (isPortrait ? 24 : 18)
+      ? clampFinite(params.bannerTopY, 0, safeHeight, defaultBottomY) - (isPortrait ? 24 : 18)
       : params.hasBottomBanner
-      ? params.height - Math.round(params.height * (isPortrait ? 0.24 : 0.23))
+      ? safeHeight - Math.round(safeHeight * (isPortrait ? 0.24 : 0.23))
       : defaultBottomY;
   const boxBottomY = Math.min(defaultBottomY, safeBannerBottomY);
-  const boxY = Math.max(36, boxBottomY - boxHeight);
+  const boxY = Math.max(36, Math.round(boxBottomY - boxHeight));
 
   const textTspans = lines
     .map((line, idx) => {
       const y = boxY + boxPadY + Math.round(fontPx * 0.88) + idx * lineHeight;
-      return `<text x="${Math.round(params.width / 2)}" y="${y}" text-anchor="middle" fill="#ffffff" font-family="Segoe UI, Arial, sans-serif" font-size="${fontPx}" font-weight="700">${escapeXml(
+      return `<text x="${Math.round(safeWidth / 2)}" y="${y}" text-anchor="middle" fill="#ffffff" font-family="Segoe UI, Arial, sans-serif" font-size="${fontPx}" font-weight="700">${escapeXml(
         line
       )}</text>`;
     })
     .join("\n");
 
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${params.width}" height="${params.height}" viewBox="0 0 ${params.width} ${params.height}">
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${safeWidth}" height="${safeHeight}" viewBox="0 0 ${safeWidth} ${safeHeight}">
     <rect x="${boxX}" y="${boxY}" width="${boxWidth}" height="${boxHeight}" rx="22" fill="#090d16" fill-opacity="0.78" stroke="#ffffff" stroke-opacity="0.24" stroke-width="2"/>
     ${textTspans}
   </svg>`;
@@ -428,16 +619,16 @@ async function renderContactAndCtaPng(params: {
   banner: OverlayBannerConfig;
   outPngPath: string;
 }): Promise<boolean> {
+  const safeWidth = clampEvenInt(params.width, 128, 3840, 1080);
+  const safeHeight = clampEvenInt(params.height, 128, 3840, 1920);
   const layout = computeBannerLayoutMetrics(
-    params.width,
-    params.height,
+    safeWidth,
+    safeHeight,
     params.banner
   );
   if (!layout.hasAnyBanner) return false;
 
-  const ctaColor = /^#[0-9a-fA-F]{6}$/.test(params.banner.ctaColorHex || "")
-    ? params.banner.ctaColorHex
-    : "#f59e0b";
+  const ctaColor = sanitizeHexColor(params.banner.ctaColorHex, "#f59e0b");
 
   const elements: string[] = [];
 
@@ -446,12 +637,12 @@ async function renderContactAndCtaPng(params: {
       <rect x="${layout.btnX}" y="${layout.btnY}" width="${layout.btnW}" height="${layout.btnH}" rx="${Math.round(
       layout.btnH / 2
     )}" fill="${ctaColor}" stroke="#ffffff" stroke-width="3"/>
-      <text x="${Math.round(params.width / 2)}" y="${
+      <text x="${Math.round(safeWidth / 2)}" y="${
       layout.btnY + Math.round(layout.btnH * 0.64)
     }" text-anchor="middle" fill="#090d16" font-family="Segoe UI, Arial, sans-serif" font-size="${
       layout.ctaFontPx
     }" font-weight="800">${escapeXml(
-      params.banner.ctaButtonText.trim().slice(0, 38)
+      stripInvalidXmlChars(params.banner.ctaButtonText || "").trim().slice(0, 38)
     )}</text>
     `);
   }
@@ -467,7 +658,7 @@ async function renderContactAndCtaPng(params: {
           padY +
           Math.round(layout.contactFontPx * 0.86) +
           idx * layout.contactLineHeight;
-        return `<text x="${Math.round(params.width / 2)}" y="${y}" text-anchor="middle" fill="#fef08a" font-family="Segoe UI, Arial, sans-serif" font-size="${
+        return `<text x="${Math.round(safeWidth / 2)}" y="${y}" text-anchor="middle" fill="#fef08a" font-family="Segoe UI, Arial, sans-serif" font-size="${
           layout.contactFontPx
         }" font-weight="800" letter-spacing="0.6">${escapeXml(line)}</text>`;
       })
@@ -479,7 +670,7 @@ async function renderContactAndCtaPng(params: {
     `);
   }
 
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${params.width}" height="${params.height}" viewBox="0 0 ${params.width} ${params.height}">
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${safeWidth}" height="${safeHeight}" viewBox="0 0 ${safeWidth} ${safeHeight}">
     ${elements.join("\n")}
   </svg>`;
 
@@ -505,112 +696,128 @@ async function normalizeSingleSceneClip(params: {
     throw new Error(`Tệp video của ${params.scene.title} chưa tồn tại.`);
   }
 
-  const startSec = Math.max(0, params.scene.trimStartSec || 0);
-  const rawEnd = params.scene.trimEndSec > startSec ? params.scene.trimEndSec : params.scene.durationSec;
-  const clipDuration = Math.max(1, rawEnd - startSec);
-  const w = params.targetWidth;
-  const h = params.targetHeight;
+  const startSec = clampFinite(params.scene.trimStartSec, 0, 600, 0);
+  const sceneDur = clampFinite(params.scene.durationSec, 1, 300, 5);
+  const rawEnd = Number(params.scene.trimEndSec);
+  const safeEnd = Number.isFinite(rawEnd) && rawEnd > startSec ? Math.min(rawEnd, 600) : startSec + sceneDur;
+  const clipDuration = clampFinite(safeEnd - startSec, 1, 300, sceneDur);
+  const w = clampEvenInt(params.targetWidth, 128, 3840, 1080);
+  const h = clampEvenInt(params.targetHeight, 128, 3840, 1920);
+  const safeFps = Math.round(clampFinite(30, 15, 60, 30));
+  const nativeAudioVolume = clampFinite(1.15, 0, 4, 1.15);
 
   const vf = [
     `[0:v]split=2[bgsrc][fgsrc]`,
     `[bgsrc]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},boxblur=24:4[bg]`,
     `[fgsrc]scale=${w}:${h}:force_original_aspect_ratio=decrease[fg]`,
-    `[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p[outv]`,
+    `[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=${safeFps},format=yuv420p[outv]`,
   ];
 
   if (params.keepNativeAudio) {
     const clipHasAudio = await probeHasAudioStream(params.scene.videoClipPath);
     if (clipHasAudio) {
       vf.push(
-        `[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.15,apad=whole_dur=${clipDuration.toFixed(
+        `[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${nativeAudioVolume.toFixed(
           2
-        )},atrim=0:${clipDuration.toFixed(2)}[outa]`
+        )},apad=whole_dur=${clipDuration.toFixed(2)},atrim=0:${clipDuration.toFixed(2)}[outa]`
       );
-      await execFileAsync(ffmpegPath, [
-        "-y",
-        "-ss",
-        startSec.toFixed(2),
-        "-t",
-        clipDuration.toFixed(2),
-        "-i",
-        params.scene.videoClipPath,
-        "-filter_complex",
-        vf.join(";"),
-        "-map",
-        "[outv]",
-        "-map",
-        "[outa]",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "18",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        params.outClipPath,
-      ]);
+      await execFileAsync(
+        ffmpegPath,
+        [
+          "-y",
+          "-ss",
+          startSec.toFixed(2),
+          "-t",
+          clipDuration.toFixed(2),
+          "-i",
+          params.scene.videoClipPath,
+          "-filter_complex",
+          vf.join(";"),
+          "-map",
+          "[outv]",
+          "-map",
+          "[outa]",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "veryfast",
+          "-crf",
+          "18",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "192k",
+          params.outClipPath,
+        ],
+        { timeout: FFMPEG_RENDER_TIMEOUT_MS, maxBuffer: FFMPEG_RENDER_MAX_BUFFER }
+      );
       return;
     } else {
-      await execFileAsync(ffmpegPath, [
-        "-y",
-        "-ss",
-        startSec.toFixed(2),
-        "-t",
-        clipDuration.toFixed(2),
-        "-i",
-        params.scene.videoClipPath,
-        "-f",
-        "lavfi",
-        "-t",
-        clipDuration.toFixed(2),
-        "-i",
-        "anullsrc=r=44100:cl=stereo",
-        "-filter_complex",
-        vf.join(";"),
-        "-map",
-        "[outv]",
-        "-map",
-        "1:a",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "18",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        params.outClipPath,
-      ]);
+      await execFileAsync(
+        ffmpegPath,
+        [
+          "-y",
+          "-ss",
+          startSec.toFixed(2),
+          "-t",
+          clipDuration.toFixed(2),
+          "-i",
+          params.scene.videoClipPath,
+          "-f",
+          "lavfi",
+          "-t",
+          clipDuration.toFixed(2),
+          "-i",
+          "anullsrc=r=44100:cl=stereo",
+          "-filter_complex",
+          vf.join(";"),
+          "-map",
+          "[outv]",
+          "-map",
+          "1:a",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "veryfast",
+          "-crf",
+          "18",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "192k",
+          params.outClipPath,
+        ],
+        { timeout: FFMPEG_RENDER_TIMEOUT_MS, maxBuffer: FFMPEG_RENDER_MAX_BUFFER }
+      );
       return;
     }
   }
 
-  await execFileAsync(ffmpegPath, [
-    "-y",
-    "-ss",
-    startSec.toFixed(2),
-    "-t",
-    clipDuration.toFixed(2),
-    "-i",
-    params.scene.videoClipPath,
-    "-filter_complex",
-    vf.join(";"),
-    "-map",
-    "[outv]",
-    "-an",
-    "-c:v",
-    "libx264",
-    "-preset",
-    "veryfast",
-    "-crf",
-    "18",
-    params.outClipPath,
-  ]);
+  await execFileAsync(
+    ffmpegPath,
+    [
+      "-y",
+      "-ss",
+      startSec.toFixed(2),
+      "-t",
+      clipDuration.toFixed(2),
+      "-i",
+      params.scene.videoClipPath,
+      "-filter_complex",
+      vf.join(";"),
+      "-map",
+      "[outv]",
+      "-an",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "veryfast",
+      "-crf",
+      "18",
+      params.outClipPath,
+    ],
+    { timeout: FFMPEG_RENDER_TIMEOUT_MS, maxBuffer: FFMPEG_RENDER_MAX_BUFFER }
+  );
 }
 
 /**
@@ -647,8 +854,13 @@ export async function composeRawVideoWithoutLogo(params: {
   }
 
   const platform = resolvePlatformSpec(params.platformId);
-  const sessionTag = `${params.projectId}_${uuidv4().slice(0, 6)}`;
+  const safeWidth = clampEvenInt(platform.width, 128, 3840, 1080);
+  const safeHeight = clampEvenInt(platform.height, 128, 3840, 1920);
+  const safeProjectId = sanitizeFileToken(params.projectId, "prj");
+  const sessionTag = `${safeProjectId}_${uuidv4().slice(0, 6)}`;
   const tempFiles: string[] = [];
+  let rawVideoPath = "";
+  let baseOutputVideoPath = "";
 
   try {
     // 1. Chuẩn hóa từng cảnh về đúng tỷ lệ khung hình nền tảng mà không méo hình
@@ -658,8 +870,8 @@ export async function composeRawVideoWithoutLogo(params: {
       tempFiles.push(normPath);
       await normalizeSingleSceneClip({
         scene: completedScenes[i],
-        targetWidth: platform.width,
-        targetHeight: platform.height,
+        targetWidth: safeWidth,
+        targetHeight: safeHeight,
         keepNativeAudio: Boolean(params.keepNativeSceneAudio),
         outClipPath: normPath,
       });
@@ -677,22 +889,34 @@ export async function composeRawVideoWithoutLogo(params: {
     const joinedVideoPath = path.join(DIRS.temp, `joined_${sessionTag}.mp4`);
     tempFiles.push(joinedVideoPath);
 
-    await execFileAsync(ffmpegPath, [
-      "-y",
-      "-f",
-      "concat",
-      "-safe",
-      "0",
-      "-i",
-      concatListPath,
-      "-c",
-      "copy",
-      joinedVideoPath,
-    ]);
+    await execFileAsync(
+      ffmpegPath,
+      [
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        concatListPath,
+        "-c",
+        "copy",
+        joinedVideoPath,
+      ],
+      { timeout: FFMPEG_RENDER_TIMEOUT_MS, maxBuffer: FFMPEG_RENDER_MAX_BUFFER }
+    );
 
-    const totalVideoDur =
-      (await probeMediaDurationSec(joinedVideoPath)) ||
-      completedScenes.reduce((acc, s) => acc + s.durationSec, 0);
+    const probedDur = await probeMediaDurationSec(joinedVideoPath);
+    const fallbackDur = completedScenes.reduce(
+      (acc, s) => acc + clampFinite(s.durationSec, 1, 300, 5),
+      0
+    );
+    const totalVideoDur = clampFinite(
+      probedDur > 0 ? probedDur : fallbackDur,
+      0.5,
+      600,
+      5
+    );
 
     // 3. Tạo lớp phủ đồ họa Phụ đề tiếng Việt & Thanh Liên hệ / Nút CTA (chưa chứa logo!)
     const inputArgs: string[] = ["-y", "-i", joinedVideoPath];
@@ -701,8 +925,8 @@ export async function composeRawVideoWithoutLogo(params: {
     let nextInputIndex = 1;
 
     const bannerMetrics = computeBannerLayoutMetrics(
-      platform.width,
-      platform.height,
+      safeWidth,
+      safeHeight,
       params.bannerOverlay
     );
     const hasBannerCandidates = bannerMetrics.hasAnyBanner;
@@ -711,8 +935,8 @@ export async function composeRawVideoWithoutLogo(params: {
       const bannerPng = path.join(DIRS.temp, `banner_${sessionTag}.png`);
       tempFiles.push(bannerPng);
       const created = await renderContactAndCtaPng({
-        width: platform.width,
-        height: platform.height,
+        width: safeWidth,
+        height: safeHeight,
         banner: params.bannerOverlay,
         outPngPath: bannerPng,
       });
@@ -727,32 +951,43 @@ export async function composeRawVideoWithoutLogo(params: {
 
     const subsEnabled = params.subtitlesEnabled !== false;
     const activeSubs = subsEnabled
-      ? params.subtitles.filter((s) => s.text && s.text.trim().length > 0)
+      ? params.subtitles.filter((s) => {
+          const clean = stripInvalidXmlChars(s.text || "").trim();
+          const st = Number(s.startSec);
+          const en = Number(s.endSec);
+          return clean.length > 0 && Number.isFinite(st) && Number.isFinite(en);
+        })
       : [];
+    const safeSubFontSize = Math.round(
+      clampFinite(params.subtitleFontSize, 24, 68, platform.largeReadableSubtitles ? 40 : 34)
+    );
     const buildSeparateCleanPass =
       Boolean(params.alsoOutputCleanNoSubVideo) && activeSubs.length > 0;
 
     if (!buildSeparateCleanPass) {
       for (let i = 0; i < activeSubs.length; i++) {
         const sub = activeSubs[i];
+        const sStartVal = clampFinite(sub.startSec, 0, totalVideoDur, 0);
+        const sEndVal = clampFinite(Math.max(sStartVal + 0.4, sub.endSec), sStartVal, totalVideoDur, totalVideoDur);
+        if (sEndVal <= sStartVal) continue;
+
         const subPng = path.join(DIRS.temp, `sub_${sessionTag}_${i}.png`);
         tempFiles.push(subPng);
         await renderSubtitleOverlayPng({
-          width: platform.width,
-          height: platform.height,
+          width: safeWidth,
+          height: safeHeight,
           text: sub.text,
-          fontSize:
-            params.subtitleFontSize || (platform.largeReadableSubtitles ? 40 : 34),
+          fontSize: safeSubFontSize,
           hasBottomBanner: hasBannerCandidates,
           bannerTopY: bannerMetrics.topOfBannerStackY,
           outPngPath: subPng,
         });
         inputArgs.push("-i", subPng);
         const outLbl = `vsub_${i}`;
-        const sStart = Math.max(0, sub.startSec).toFixed(2);
-        const sEnd = Math.max(sub.startSec + 0.4, sub.endSec).toFixed(2);
         filterChains.push(
-          `[${currentVideoLabel}][${nextInputIndex}:v]overlay=0:0:enable='between(t,${sStart},${sEnd})'[${outLbl}]`
+          `[${currentVideoLabel}][${nextInputIndex}:v]overlay=0:0:enable='between(t,${sStartVal.toFixed(
+            2
+          )},${sEndVal.toFixed(2)})'[${outLbl}]`
         );
         currentVideoLabel = outLbl;
         nextInputIndex++;
@@ -761,6 +996,7 @@ export async function composeRawVideoWithoutLogo(params: {
 
     // 4. Hòa trộn âm thanh: (A) Âm thanh khẩu hình gốc trên cảnh video HOẶC (B) Giọng đọc tiếng Việt căn chuẩn từng cảnh + Nhạc nền
     const useNativeDialogue = Boolean(params.keepNativeSceneAudio);
+    const joinedHasAudio = useNativeDialogue ? await probeHasAudioStream(joinedVideoPath) : false;
     const hasVoice =
       !useNativeDialogue &&
       Boolean(params.voiceAudioPath && fs.existsSync(params.voiceAudioPath));
@@ -781,10 +1017,10 @@ export async function composeRawVideoWithoutLogo(params: {
       musicInputIdx = nextInputIndex++;
     }
 
-    const bgmVol = Math.min(1.0, Math.max(0.0, (params.backgroundMusicVolume ?? 22) / 100));
+    const bgmVol = clampFinite((params.backgroundMusicVolume ?? 22) / 100, 0, 1, 0.22);
     let audioMapArg = "";
 
-    if (useNativeDialogue && musicInputIdx >= 0) {
+    if (useNativeDialogue && joinedHasAudio && musicInputIdx >= 0) {
       filterChains.push(
         `[0:a]aresample=44100,apad=whole_dur=${totalVideoDur.toFixed(2)}[va]`
       );
@@ -795,7 +1031,7 @@ export async function composeRawVideoWithoutLogo(params: {
       );
       filterChains.push(`[va][ma]amix=inputs=2:duration=first:dropout_transition=2[outa]`);
       audioMapArg = "[outa]";
-    } else if (useNativeDialogue) {
+    } else if (useNativeDialogue && joinedHasAudio) {
       filterChains.push(
         `[0:a]aresample=44100,atrim=0:${totalVideoDur.toFixed(2)}[outa]`
       );
@@ -827,14 +1063,14 @@ export async function composeRawVideoWithoutLogo(params: {
       audioMapArg = "[outa]";
     }
 
-    const rawVideoPath = path.join(
+    rawVideoPath = path.join(
       DIRS.generatedCompositedRaw,
-      `raw_nologo_${params.projectId}_${platform.id}_${uuidv4().slice(0, 6)}.mp4`
+      `raw_nologo_${safeProjectId}_${platform.id}_${uuidv4().slice(0, 6)}.mp4`
     );
-    const baseOutputVideoPath = buildSeparateCleanPass
+    baseOutputVideoPath = buildSeparateCleanPass
       ? path.join(
           DIRS.generatedCompositedRaw,
-          `raw_nosub_nologo_${params.projectId}_${platform.id}_${uuidv4().slice(0, 6)}.mp4`
+          `raw_nosub_nologo_${safeProjectId}_${platform.id}_${uuidv4().slice(0, 6)}.mp4`
         )
       : rawVideoPath;
 
@@ -867,57 +1103,72 @@ export async function composeRawVideoWithoutLogo(params: {
       baseOutputVideoPath
     );
 
-    await execFileAsync(ffmpegPath, ffArgs);
+    await execFileAsync(ffmpegPath, ffArgs, {
+      timeout: FFMPEG_RENDER_TIMEOUT_MS,
+      maxBuffer: FFMPEG_RENDER_MAX_BUFFER,
+    });
 
     if (buildSeparateCleanPass) {
       const subArgs: string[] = ["-y", "-i", baseOutputVideoPath];
       const subFilters: string[] = [];
       let subLabel = "0:v";
+      let subIdx = 1;
       for (let i = 0; i < activeSubs.length; i++) {
         const sub = activeSubs[i];
+        const sStartVal = clampFinite(sub.startSec, 0, totalVideoDur, 0);
+        const sEndVal = clampFinite(Math.max(sStartVal + 0.4, sub.endSec), sStartVal, totalVideoDur, totalVideoDur);
+        if (sEndVal <= sStartVal) continue;
+
         const subPng = path.join(DIRS.temp, `sub_${sessionTag}_${i}.png`);
         tempFiles.push(subPng);
         await renderSubtitleOverlayPng({
-          width: platform.width,
-          height: platform.height,
+          width: safeWidth,
+          height: safeHeight,
           text: sub.text,
-          fontSize:
-            params.subtitleFontSize || (platform.largeReadableSubtitles ? 40 : 34),
+          fontSize: safeSubFontSize,
           hasBottomBanner: hasBannerCandidates,
           bannerTopY: bannerMetrics.topOfBannerStackY,
           outPngPath: subPng,
         });
         subArgs.push("-i", subPng);
         const outLbl = `vsub_${i}`;
-        const sStart = Math.max(0, sub.startSec).toFixed(2);
-        const sEnd = Math.max(sub.startSec + 0.4, sub.endSec).toFixed(2);
         subFilters.push(
-          `[${subLabel}][${i + 1}:v]overlay=0:0:enable='between(t,${sStart},${sEnd})'[${outLbl}]`
+          `[${subLabel}][${subIdx}:v]overlay=0:0:enable='between(t,${sStartVal.toFixed(
+            2
+          )},${sEndVal.toFixed(2)})'[${outLbl}]`
         );
         subLabel = outLbl;
+        subIdx++;
       }
-      subArgs.push(
-        "-filter_complex",
-        subFilters.join(";"),
-        "-map",
-        `[${subLabel}]`,
-        "-map",
-        "0:a?",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "16",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "copy",
-        "-movflags",
-        "+faststart",
-        rawVideoPath
-      );
-      await execFileAsync(ffmpegPath, subArgs);
+      if (subFilters.length > 0) {
+        subArgs.push(
+          "-filter_complex",
+          subFilters.join(";"),
+          "-map",
+          `[${subLabel}]`,
+          "-map",
+          "0:a?",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "veryfast",
+          "-crf",
+          "16",
+          "-pix_fmt",
+          "yuv420p",
+          "-c:a",
+          "copy",
+          "-movflags",
+          "+faststart",
+          rawVideoPath
+        );
+        await execFileAsync(ffmpegPath, subArgs, {
+          timeout: FFMPEG_RENDER_TIMEOUT_MS,
+          maxBuffer: FFMPEG_RENDER_MAX_BUFFER,
+        });
+      } else {
+        fs.copyFileSync(baseOutputVideoPath, rawVideoPath);
+      }
     }
 
     return {
@@ -930,15 +1181,15 @@ export async function composeRawVideoWithoutLogo(params: {
       durationSec: Number(totalVideoDur.toFixed(2)),
       platform,
     };
+  } catch (err) {
+    if (rawVideoPath) safeUnlinkInsideDir(rawVideoPath, [DIRS.generatedCompositedRaw]);
+    if (baseOutputVideoPath && baseOutputVideoPath !== rawVideoPath) {
+      safeUnlinkInsideDir(baseOutputVideoPath, [DIRS.generatedCompositedRaw]);
+    }
+    throw err;
   } finally {
     for (const f of tempFiles) {
-      if (fs.existsSync(f)) {
-        try {
-          fs.unlinkSync(f);
-        } catch {
-          // Bỏ qua lỗi xóa file tạm
-        }
-      }
+      safeUnlinkInsideDir(f, [DIRS.temp]);
     }
   }
 }
@@ -968,16 +1219,32 @@ export async function compositeOriginalLogoAndVerifyExport(params: {
     throw new Error("Không tìm thấy tệp video nền trước khi ghép logo.");
   }
 
-  const prefix = params.outputPrefix || "video_ads";
+  const prefix = sanitizeFileToken(params.outputPrefix, "video_ads");
+  const safeProjectId = sanitizeFileToken(params.projectId, "prj");
   const finalVideoPath = path.join(
     DIRS.generatedExports,
-    `${prefix}_${params.projectId}_${params.platform.id}_${uuidv4().slice(0, 6)}.mp4`
+    `${prefix}_${safeProjectId}_${params.platform.id}_${uuidv4().slice(0, 6)}.mp4`
   );
+
+  const inputHadAudio = await probeHasAudioStream(params.rawVideoWithoutLogoPath);
+
+  const assertPlayableOutput = async (): Promise<number> => {
+    const health = await probeOutputVideoHealth(finalVideoPath);
+    if (!health.valid) {
+      safeUnlinkInsideDir(finalVideoPath, [DIRS.generatedExports]);
+      throw new Error(health.error || "Video MP4 xuất ra bị lỗi, không thể phát.");
+    }
+    if (inputHadAudio && !health.hasAudio) {
+      safeUnlinkInsideDir(finalVideoPath, [DIRS.generatedExports]);
+      throw new Error("Video MP4 xuất ra bị mất luồng âm thanh so với bản dựng gốc.");
+    }
+    return health.sizeBytes;
+  };
 
   // Trường hợp người dùng không chọn ghép logo cho dự án này
   if (!params.logoOverlay.enabled || !params.logoOverlay.logoId) {
     fs.copyFileSync(params.rawVideoWithoutLogoPath, finalVideoPath);
-    const stat = fs.statSync(finalVideoPath);
+    const fileSizeBytes = await assertPlayableOutput();
     const noLogoReport: LogoIntegrityReport = {
       verified: true,
       checkedAt: new Date().toISOString(),
@@ -1000,7 +1267,7 @@ export async function compositeOriginalLogoAndVerifyExport(params: {
     return {
       finalVideoPath,
       finalVideoUrl: toStoragePublicUrl(finalVideoPath),
-      fileSizeBytes: stat.size,
+      fileSizeBytes,
       logoIntegrityReport: noLogoReport,
     };
   }
@@ -1010,58 +1277,76 @@ export async function compositeOriginalLogoAndVerifyExport(params: {
     throw new Error("Logo đã chọn không tồn tại trong Kho Bảo Toàn Logo. Vui lòng chọn lại logo gốc.");
   }
 
+  const safeWidth = clampEvenInt(params.platform.width, 128, 3840, 1080);
+  const safeHeight = clampEvenInt(params.platform.height, 128, 3840, 1920);
   const placement = computeLockedLogoPlacement(
     logo,
     params.logoOverlay,
-    params.platform.width,
-    params.platform.height
+    safeWidth,
+    safeHeight
   );
 
+  const rw = Math.max(12, Math.round(clampFinite(placement.renderedWidth, 12, safeWidth, 120)));
+  const rh = Math.max(12, Math.round(clampFinite(placement.renderedHeight, 12, safeHeight, 40)));
+  const ox = Math.max(0, Math.round(clampFinite(placement.x, 0, Math.max(0, safeWidth - rw), 0)));
+  const oy = Math.max(0, Math.round(clampFinite(placement.y, 0, Math.max(0, safeHeight - rh), 0)));
+  const safePlacement = { x: ox, y: oy, renderedWidth: rw, renderedHeight: rh };
+
   // Lớp đồ họa riêng biệt: Giữ nguyên màu RGBA, độ trong suốt & tỷ lệ gốc bằng bộ lọc Lanczos chính xác cao
-  const overlayFilter = `[1:v]format=rgba,scale=${placement.renderedWidth}:${placement.renderedHeight}:flags=lanczos[lg];[0:v][lg]overlay=${placement.x}:${placement.y}:format=auto[outv]`;
+  const overlayFilter = `[1:v]format=rgba,scale=${rw}:${rh}:flags=lanczos[lg];[0:v][lg]overlay=${ox}:${oy}:format=auto[outv]`;
 
-  await execFileAsync(ffmpegPath, [
-    "-y",
-    "-i",
-    params.rawVideoWithoutLogoPath,
-    "-i",
-    logo.overlayReadyPngPath,
-    "-filter_complex",
-    overlayFilter,
-    "-map",
-    "[outv]",
-    "-map",
-    "0:a?",
-    "-c:v",
-    "libx264",
-    "-preset",
-    "fast",
-    "-crf",
-    "15",
-    "-pix_fmt",
-    "yuv420p",
-    "-c:a",
-    "copy",
-    "-movflags",
-    "+faststart",
-    finalVideoPath,
-  ]);
+  try {
+    await execFileAsync(
+      ffmpegPath,
+      [
+        "-y",
+        "-i",
+        params.rawVideoWithoutLogoPath,
+        "-i",
+        logo.overlayReadyPngPath,
+        "-filter_complex",
+        overlayFilter,
+        "-map",
+        "[outv]",
+        "-map",
+        "0:a?",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "15",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "copy",
+        "-movflags",
+        "+faststart",
+        finalVideoPath,
+      ],
+      { timeout: FFMPEG_RENDER_TIMEOUT_MS, maxBuffer: FFMPEG_RENDER_MAX_BUFFER }
+    );
+  } catch (err) {
+    safeUnlinkInsideDir(finalVideoPath, [DIRS.generatedExports]);
+    throw err;
+  }
 
-  // Cổng kiểm định bắt buộc: Nếu logo bị sai lệch -> tự động xóa tệp lỗi và ném ngoại lệ chặn xuất!
+  // Cổng kiểm định bắt buộc (đa khung hình đầu/giữa/cuối): Nếu logo bị sai lệch -> tự động xóa tệp lỗi và ném ngoại lệ chặn xuất!
   const logoIntegrityReport = await verifyLogoIntegrityAfterRender({
     logoId: logo.id,
-    placement,
-    videoWidth: params.platform.width,
-    videoHeight: params.platform.height,
+    placement: safePlacement,
+    videoWidth: safeWidth,
+    videoHeight: safeHeight,
     rawVideoWithoutLogoPath: params.rawVideoWithoutLogoPath,
     finalVideoWithLogoPath: finalVideoPath,
   });
 
-  const stat = fs.statSync(finalVideoPath);
+  // Kiểm tra sức khỏe tệp MP4 xuất ra (phát được, thời lượng > 0.3s, không mất âm thanh)
+  const fileSizeBytes = await assertPlayableOutput();
   return {
     finalVideoPath,
     finalVideoUrl: toStoragePublicUrl(finalVideoPath),
-    fileSizeBytes: stat.size,
+    fileSizeBytes,
     logoIntegrityReport,
   };
 }

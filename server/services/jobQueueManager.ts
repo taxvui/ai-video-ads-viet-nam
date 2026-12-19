@@ -9,6 +9,7 @@ import {
   getProjectById,
   getServerConfig,
   insertExportRecord,
+  listProjects,
   upsertProject,
 } from "../db";
 import { VIDEO_TEMPLATES } from "../../shared/catalogs";
@@ -65,6 +66,7 @@ class VideoJobQueueManager {
   private queue: QueueTask[] = [];
   private activeCount = 0;
   private activeProjects = new Set<string>();
+  private shuttingDown = false;
 
   public getQueueSnapshot(): { queuedCount: number; activeCount: number; activeProjectIds: string[] } {
     return {
@@ -74,9 +76,102 @@ class VideoJobQueueManager {
     };
   }
 
+  public isProjectQueuedOrActive(projectId: string): boolean {
+    return (
+      this.activeProjects.has(projectId) ||
+      this.queue.some((t) => t.projectId === projectId)
+    );
+  }
+
+  /**
+   * Phục hồi các dự án bị gián đoạn khi máy chủ khởi động lại (tránh treo vô hạn ở trạng thái đang chạy).
+   */
+  public recoverStalledProjectsOnStartup(): number {
+    const runningStatuses = new Set([
+      "trong-hang-doi",
+      "dang-viet-kich-ban",
+      "dang-tao-giong-doc",
+      "dang-tao-canh-video",
+      "dang-ghep-logo-va-dung-phim",
+      "dang-kiem-dinh-logo",
+    ]);
+    let recovered = 0;
+    for (const prj of listProjects()) {
+      let modified = false;
+      if (runningStatuses.has(prj.status)) {
+        prj.status = "loi";
+        prj.errorMessage =
+          "Máy chủ đã khởi động lại trong khi tác vụ đang xử lý. Các phân cảnh đã hoàn tất vẫn được giữ nguyên — vui lòng nhấn 'Thử lại' để tiếp tục.";
+        prj.currentStepMessage = "Tạm dừng do máy chủ khởi động lại — nhấn 'Thử lại' để tiếp tục";
+        modified = true;
+      }
+      for (const sc of prj.scenes) {
+        if (sc.status === "dang-tao") {
+          sc.status = "cho-xu-ly";
+          sc.errorMessage = "Bị gián đoạn do máy chủ khởi động lại.";
+          modified = true;
+        }
+      }
+      if (modified) {
+        upsertProject(prj);
+        recovered++;
+      }
+    }
+    return recovered;
+  }
+
+  /**
+   * Dọn dẹp tệp tạm quá hạn trong storage/temp để tránh đầy ổ đĩa trên Production.
+   */
+  public cleanupStaleTempFiles(maxAgeHours = 24): number {
+    const cutoffMs = Date.now() - maxAgeHours * 60 * 60 * 1000;
+    let removed = 0;
+    try {
+      if (!fs.existsSync(DIRS.temp)) return 0;
+      for (const name of fs.readdirSync(DIRS.temp)) {
+        // Không xóa các tệp cache phẳng sản phẩm đang được sản phẩm tham chiếu trực tiếp
+        if (name.startsWith("garment_exact_extract_")) continue;
+        if (name.startsWith("char_head_id_")) continue;
+        const fullPath = path.join(DIRS.temp, name);
+        try {
+          const st = fs.statSync(fullPath);
+          if (st.isFile() && st.mtimeMs < cutoffMs) {
+            fs.unlinkSync(fullPath);
+            removed++;
+          }
+        } catch {
+          // ignore per-file cleanup errors
+        }
+      }
+    } catch {
+      // ignore directory errors
+    }
+    return removed;
+  }
+
+  public beginShutdown(): void {
+    this.shuttingDown = true;
+    const dropped = this.queue.splice(0, this.queue.length);
+    for (const task of dropped) {
+      const prj = getProjectById(task.projectId);
+      if (prj && prj.status === "trong-hang-doi") {
+        prj.status = "loi";
+        prj.errorMessage = "Máy chủ đang tắt để bảo trì. Vui lòng nhấn 'Thử lại' sau khi máy chủ hoạt động lại.";
+        prj.currentStepMessage = "Hàng đợi tạm dừng do bảo trì máy chủ";
+        upsertProject(prj);
+      }
+    }
+  }
+
   public enqueueFullProject(projectId: string): VideoProject {
+    if (this.shuttingDown) {
+      throw new Error("Máy chủ đang tạm dừng để khởi động lại. Vui lòng thử lại sau giây lát.");
+    }
     const project = getProjectById(projectId);
     if (!project) throw new Error("Không tìm thấy dự án video.");
+    if (this.isProjectQueuedOrActive(projectId)) {
+      throw new Error("Dự án này hiện đang nằm trong hàng đợi hoặc đang xử lý. Vui lòng chờ tác vụ hoàn tất.");
+    }
 
     // Kiểm tra kết nối API thực tế ngay trước khi đưa vào hàng đợi (Mục XV: Không giả lập thành công khi chưa kết nối API!)
     const cfg = getServerConfig();
@@ -128,8 +223,14 @@ class VideoJobQueueManager {
   }
 
   public enqueueSingleScene(projectId: string, sceneId: string): VideoProject {
+    if (this.shuttingDown) {
+      throw new Error("Máy chủ đang tạm dừng để khởi động lại. Vui lòng thử lại sau giây lát.");
+    }
     const project = getProjectById(projectId);
     if (!project) throw new Error("Không tìm thấy dự án video.");
+    if (this.isProjectQueuedOrActive(projectId)) {
+      throw new Error("Dự án này đang xử lý một tác vụ khác. Vui lòng chờ hoàn tất trước khi tạo lại cảnh.");
+    }
 
     const cfg = getServerConfig();
     const videoProvider = getVideoProvider(project.videoProvider || cfg.defaultVideoProvider);
@@ -144,17 +245,6 @@ class VideoJobQueueManager {
 
     target.status = "cho-xu-ly";
     target.errorMessage = "";
-    // Nếu người dùng bấm "Tạo lại toàn bộ video" trên một dự án đã hoàn thành trước đó, đặt lại trạng thái các cảnh để kết xuất mới đồng bộ 100%
-    if (
-      project.scenes.length > 0 &&
-      project.scenes.every((s) => s.status === "hoan-thanh")
-    ) {
-      for (const s of project.scenes) {
-        s.status = "cho-xu-ly";
-        s.errorMessage = "";
-      }
-    }
-
     project.status = "trong-hang-doi";
     project.errorMessage = "";
     project.currentStepMessage = `Đang xếp hàng tạo lại riêng ${target.title}...`;
@@ -171,18 +261,13 @@ class VideoJobQueueManager {
   }
 
   public enqueueRecompose(projectId: string, regenerateVoice = false): VideoProject {
+    if (this.shuttingDown) {
+      throw new Error("Máy chủ đang tạm dừng để khởi động lại. Vui lòng thử lại sau giây lát.");
+    }
     const project = getProjectById(projectId);
     if (!project) throw new Error("Không tìm thấy dự án video.");
-
-    // Nếu người dùng bấm "Tạo lại toàn bộ video" trên một dự án đã hoàn thành trước đó, đặt lại trạng thái các cảnh để kết xuất mới đồng bộ 100%
-    if (
-      project.scenes.length > 0 &&
-      project.scenes.every((s) => s.status === "hoan-thanh")
-    ) {
-      for (const s of project.scenes) {
-        s.status = "cho-xu-ly";
-        s.errorMessage = "";
-      }
+    if (this.isProjectQueuedOrActive(projectId)) {
+      throw new Error("Dự án này đang xử lý một tác vụ khác. Vui lòng chờ hoàn tất trước khi dựng lại.");
     }
 
     project.status = "trong-hang-doi";
@@ -201,6 +286,7 @@ class VideoJobQueueManager {
   }
 
   private pump(): void {
+    if (this.shuttingDown) return;
     const maxConcurrency = Math.max(1, getServerConfig().maxQueueConcurrency || 2);
     while (this.activeCount < maxConcurrency && this.queue.length > 0) {
       const nextIdx = this.queue.findIndex((t) => !this.activeProjects.has(t.projectId));
@@ -445,7 +531,7 @@ class VideoJobQueueManager {
           sc.visualDescriptionVi = sanitizePromptForBroadcastSafety(sc.visualDescriptionVi);
           sc.aiVideoPrompt = buildSceneVideoPrompt({
             sceneVisualVi: sc.visualDescriptionVi,
-            sceneActionEn: sc.visualDescriptionVi,
+            sceneActionEn: "", // Để buildSceneVideoPrompt sinh câu lệnh hành động tiếng Anh chuẩn theo đúng ngành hàng (tránh rò rỉ tiếng Việt vào prompt EN!)
             narrationText: sc.narrationText,
             syncMode,
             character,

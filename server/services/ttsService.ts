@@ -47,6 +47,65 @@ function stripBearerPrefix(rawKey: string): string {
   return rawKey.trim().replace(/^Bearer\s+/i, "").trim();
 }
 
+function sanitizeApiErrorText(
+  raw: string,
+  secrets: Array<string | undefined> = []
+): string {
+  let out = raw || "";
+  for (const secret of secrets) {
+    const clean = secret ? stripBearerPrefix(secret) : "";
+    if (clean && clean.length >= 6) {
+      out = out.split(clean).join("[REDACTED]");
+    }
+  }
+  return out
+    .replace(/\bBearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [REDACTED]")
+    .replace(/\bvn_(?:sk|test)_[0-9A-Za-z_\-]{6,}\b/g, "[REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z_\-]{10,}\b/g, "[REDACTED]")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isLikelyAudioBuffer(buf: Buffer): boolean {
+  if (buf.byteLength < 12) return false;
+  // WAV: "RIFF....WAVE"
+  if (
+    buf.toString("ascii", 0, 4) === "RIFF" &&
+    buf.toString("ascii", 8, 12) === "WAVE"
+  ) {
+    return true;
+  }
+  // MP3: "ID3" or MPEG frame sync
+  if (
+    buf.toString("ascii", 0, 3) === "ID3" ||
+    (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)
+  ) {
+    return true;
+  }
+  // OGG: "OggS"
+  if (buf.toString("ascii", 0, 4) === "OggS") {
+    return true;
+  }
+  // FLAC: "fLaC"
+  if (buf.toString("ascii", 0, 4) === "fLaC") {
+    return true;
+  }
+  // MP4/M4A: "ftyp"
+  if (buf.toString("ascii", 4, 8) === "ftyp") {
+    return true;
+  }
+  return false;
+}
+
+function isTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err.name === "TimeoutError" ||
+    err.name === "AbortError" ||
+    /aborted|timed?\s*out/i.test(err.message)
+  );
+}
+
 function resolveVoicePreset(voiceId: string): VietnameseVoice {
   return (
     VIETNAMESE_VOICES.find((v) => v.id === voiceId) ||
@@ -93,20 +152,27 @@ async function masterVoiceAudioWithFfmpeg(
     filters.push(`volume=${volumeRatio.toFixed(3)}`);
   }
 
-  await execFileAsync(ffmpegPath, [
-    "-y",
-    "-i",
-    rawInputPath,
-    "-af",
-    filters.join(","),
-    "-ar",
-    "44100",
-    "-ac",
-    "2",
-    "-c:a",
-    "pcm_s16le",
-    finalWavPath,
-  ]);
+  await execFileAsync(
+    ffmpegPath,
+    [
+      "-y",
+      "-i",
+      rawInputPath,
+      "-af",
+      filters.join(","),
+      "-ar",
+      "44100",
+      "-ac",
+      "2",
+      "-c:a",
+      "pcm_s16le",
+      finalWavPath,
+    ],
+    {
+      timeout: 60_000,
+      maxBuffer: 10 * 1024 * 1024,
+    }
+  );
 }
 
 /**
@@ -126,20 +192,35 @@ async function synthesizeWithVieneuTts(
     voice.vieneuVoiceId;
   const clampedSpeed = Math.min(2.0, Math.max(0.5, settings.speed || 1.0));
 
-  const resp = await fetch(`${VIENEU_API_BASE_URL}/audio/speech`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${cleanKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "vieneu-v4",
-      input: normalizedText,
-      voice: targetVoiceId,
-      response_format: "wav",
-      speed: clampedSpeed,
-    }),
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(`${VIENEU_API_BASE_URL}/audio/speech`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cleanKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "vieneu-v4",
+        input: normalizedText,
+        voice: targetVoiceId,
+        response_format: "wav",
+        speed: clampedSpeed,
+      }),
+      signal: AbortSignal.timeout(45_000),
+    });
+  } catch (err) {
+    if (isTimeoutError(err)) {
+      throw new Error(
+        "Yêu cầu tổng hợp giọng nói VieNeu vượt quá thời gian chờ (45 giây). Vui lòng thử lại."
+      );
+    }
+    const safeMsg = sanitizeApiErrorText(
+      err instanceof Error ? err.message : String(err),
+      [vieneuApiKey, cleanKey]
+    );
+    throw new Error(`Không thể kết nối máy chủ VieNeu TTS: ${safeMsg || "Lỗi mạng tạm thời"}.`);
+  }
 
   if (!resp.ok) {
     const rawErr = await resp.text().catch(() => "");
@@ -150,6 +231,7 @@ async function synthesizeWithVieneuTts(
     } catch {
       apiErrMessage = rawErr.slice(0, 200);
     }
+    apiErrMessage = sanitizeApiErrorText(apiErrMessage, [vieneuApiKey, cleanKey]);
 
     if (resp.status === 401) {
       throw new Error(
@@ -177,11 +259,37 @@ async function synthesizeWithVieneuTts(
     );
   }
 
+  const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+  if (
+    contentType.includes("text/html") ||
+    contentType.includes("text/plain") ||
+    contentType.includes("application/json")
+  ) {
+    throw new Error(
+      `Phản hồi từ VieNeu API không phải tệp âm thanh hợp lệ (Content-Type: ${contentType}).`
+    );
+  }
+
   const arr = await resp.arrayBuffer();
-  if (arr.byteLength < 200) {
+  const buf = Buffer.from(arr);
+  if (buf.byteLength < 200) {
     throw new Error("Dữ liệu âm thanh trả về từ VieNeu API quá ngắn hoặc không hợp lệ.");
   }
-  return Buffer.from(arr);
+  const hasAudioContentType =
+    contentType.startsWith("audio/") ||
+    contentType.includes("application/octet-stream");
+  if (!isLikelyAudioBuffer(buf) && !hasAudioContentType) {
+    throw new Error(
+      "Dữ liệu trả về từ VieNeu API không khớp định dạng âm thanh (WAV/MP3/OGG/FLAC)."
+    );
+  }
+  const headText = buf.subarray(0, 64).toString("utf8").trimStart();
+  if (headText.startsWith("<") || headText.startsWith("{")) {
+    throw new Error(
+      "VieNeu API trả về nội dung lỗi dạng văn bản/HTML thay vì tệp âm thanh WAV."
+    );
+  }
+  return buf;
 }
 
 /**
@@ -197,16 +305,31 @@ export async function fetchVieneuVoiceCatalog(
     headers.Authorization = `Bearer ${cleanKey}`;
   }
 
-  const resp = await fetch(`${VIENEU_API_BASE_URL}/voices?engine=v4`, {
-    method: "GET",
-    headers,
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(`${VIENEU_API_BASE_URL}/voices?engine=v4`, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(45_000),
+    });
+  } catch (err) {
+    if (isTimeoutError(err)) {
+      throw new Error(
+        "Yêu cầu tải danh mục giọng đọc VieNeu vượt quá thời gian chờ (45 giây)."
+      );
+    }
+    const safeMsg = sanitizeApiErrorText(
+      err instanceof Error ? err.message : String(err),
+      [apiKey, cleanKey]
+    );
+    throw new Error(`Không thể kết nối danh mục giọng đọc VieNeu: ${safeMsg || "Lỗi mạng tạm thời"}.`);
+  }
 
   if (!resp.ok) {
     throw new Error(`Không thể tải danh mục giọng đọc VieNeu (Mã HTTP ${resp.status}).`);
   }
 
-  const data = (await resp.json()) as {
+  let data: {
     voices?: Array<{
       id?: string;
       name?: string;
@@ -216,6 +339,11 @@ export async function fetchVieneuVoiceCatalog(
       kind?: string;
     }>;
   };
+  try {
+    data = (await resp.json()) as typeof data;
+  } catch {
+    throw new Error("Danh mục giọng đọc trả về từ VieNeu không đúng định dạng JSON.");
+  }
 
   return (data.voices || [])
     .filter((v) => Boolean(v.id))
@@ -243,15 +371,33 @@ export async function verifyVieneuApiKey(rawKey: string): Promise<{
     throw new Error("Chưa có khóa API VieNeu để kiểm tra kết nối.");
   }
 
-  const resp = await fetch(`${VIENEU_API_BASE_URL}/audio/voices?engine=v4`, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${cleanKey}`,
-    },
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(`${VIENEU_API_BASE_URL}/audio/voices?engine=v4`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${cleanKey}`,
+      },
+      signal: AbortSignal.timeout(45_000),
+    });
+  } catch (err) {
+    if (isTimeoutError(err)) {
+      throw new Error(
+        "Yêu cầu kiểm tra khóa API VieNeu vượt quá thời gian chờ (45 giây)."
+      );
+    }
+    const safeMsg = sanitizeApiErrorText(
+      err instanceof Error ? err.message : String(err),
+      [rawKey, cleanKey]
+    );
+    throw new Error(`Không thể kết nối máy chủ VieNeu để kiểm tra khóa API: ${safeMsg || "Lỗi mạng tạm thời"}.`);
+  }
 
   if (!resp.ok) {
-    const errText = await resp.text().catch(() => "");
+    const errText = sanitizeApiErrorText(
+      (await resp.text().catch(() => "")).slice(0, 140),
+      [rawKey, cleanKey]
+    );
     if (resp.status === 401) {
       throw new Error("Khóa API VieNeu không chính xác hoặc đã bị thu hồi (Mã 401).");
     }
@@ -261,11 +407,16 @@ export async function verifyVieneuApiKey(rawKey: string): Promise<{
       );
     }
     throw new Error(
-      `Không thể xác thực khóa API VieNeu (Mã HTTP ${resp.status}): ${errText.slice(0, 140)}`
+      `Không thể xác thực khóa API VieNeu (Mã HTTP ${resp.status}): ${errText || "Không rõ nguyên nhân"}`
     );
   }
 
-  const data = (await resp.json()) as { voices?: unknown[] };
+  let data: { voices?: unknown[] };
+  try {
+    data = (await resp.json()) as { voices?: unknown[] };
+  } catch {
+    throw new Error("Phản hồi xác thực khóa API từ VieNeu không đúng định dạng JSON.");
+  }
   const count = Array.isArray(data.voices) ? data.voices.length : 0;
   return {
     ok: true,
@@ -342,30 +493,41 @@ async function synthesizeWithGeminiTts(
     emotionObj?.styleHint || "natural and clear"
   }, commercial delivery: ${adStyleObj?.label || "quảng cáo chuyên nghiệp"}`;
 
-  const interaction = await ai.interactions.create({
-    model: "gemini-3.8-flash-tts",
-    input: [
-      {
-        type: "user_input",
-        content: [
-          {
-            type: "text",
-            text: normalizedText,
-            annotations: [
-              {
-                type: "speech_metadata",
-                style: stylePrompt,
-              },
-            ],
-          },
-        ],
-      },
-    ] as never,
-    response_format: { type: "audio" } as never,
-    generation_config: {
-      speech_config: [{ voice: targetVoice }],
-    } as never,
-  });
+  let interaction: Awaited<ReturnType<typeof ai.interactions.create>>;
+  try {
+    interaction = await ai.interactions.create({
+      model: "gemini-3.8-flash-tts",
+      input: [
+        {
+          type: "user_input",
+          content: [
+            {
+              type: "text",
+              text: normalizedText,
+              annotations: [
+                {
+                  type: "speech_metadata",
+                  style: stylePrompt,
+                },
+              ],
+            },
+          ],
+        },
+      ] as never,
+      response_format: { type: "audio" } as never,
+      generation_config: {
+        speech_config: [{ voice: targetVoice }],
+      } as never,
+    });
+  } catch (err) {
+    const safeMsg = sanitizeApiErrorText(
+      err instanceof Error ? err.message : String(err),
+      [apiKey]
+    );
+    throw new Error(
+      `Lỗi tổng hợp giọng nói Google Gemini TTS: ${safeMsg || "Không thể kết nối máy chủ"}.`
+    );
+  }
 
   const directB64 = (
     interaction as unknown as { output_audio?: { data?: string } }

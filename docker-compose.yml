@@ -1,0 +1,26 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai-video-ads-vn
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+    ports:
+      # Chỉ bind localhost để đặt sau reverse proxy (Nginx/Caddy/Cloudflare Tunnel)
+      - "127.0.0.1:3000:3000"
+    volumes:
+      # Trên Linux host, đảm bảo quyền ghi cho user `node` (UID/GID 1000):
+      #   sudo chown -R 1000:1000 ./storage
+      - ./storage:/app/storage
+    stop_grace_period: 30s
+    mem_limit: 2g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

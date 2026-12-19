@@ -1,6 +1,13 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { LogOut } from "lucide-react";
 import type { NavSectionId, VideoProject } from "@shared/types";
-import { api, type BootstrapPayload } from "./api";
+import {
+  api,
+  ApiError,
+  AUTH_REQUIRED_EVENT,
+  type BootstrapPayload,
+} from "./api";
+import { LoginGate } from "./components/LoginGate";
 import { SidebarNav } from "./components/SidebarNav";
 import { HomeView } from "./components/HomeView";
 import { CreateVideoView } from "./components/CreateVideoView";
@@ -19,6 +26,11 @@ export const App: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
 
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+
   const [activeSection, setActiveSection] = useState<NavSectionId>("trang-chu");
   const [createMode, setCreateMode] = useState<"nhanh" | "day-du">("nhanh");
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
@@ -35,6 +47,12 @@ export const App: React.FC = () => {
       setData(payload);
       setLoadError("");
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthRequired(true);
+        setAuthenticated(false);
+        setLoadError("");
+        return;
+      }
       setLoadError(
         err instanceof Error ? err.message : "Không thể tải dữ liệu từ máy chủ."
       );
@@ -43,14 +61,55 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  useEffect(() => {
-    refreshData();
+  const checkAuthAndBootstrap = useCallback(async () => {
+    setLoading(true);
+    setLoadError("");
+    try {
+      const status = await api.getAuthStatus();
+      setAuthChecked(true);
+      setAuthRequired(Boolean(status.authRequired));
+      setAuthenticated(Boolean(status.authenticated));
+
+      if (status.authRequired && !status.authenticated) {
+        setLoading(false);
+        return;
+      }
+
+      await refreshData();
+    } catch (err) {
+      setAuthChecked(true);
+      setLoadError(
+        err instanceof Error
+          ? err.message
+          : "Không thể kiểm tra trạng thái xác thực với máy chủ."
+      );
+      setLoading(false);
+    }
   }, [refreshData]);
 
-  // Tự động cập nhật tiến trình thời gian thực khi có dự án đang chạy trong hàng đợi
   useEffect(() => {
-    if (!data) return;
-    const hasRunningProject =
+    checkAuthAndBootstrap();
+  }, [checkAuthAndBootstrap]);
+
+  // Chuyển về màn hình đăng nhập ngay lập tức khi phiên làm việc hết hạn (HTTP 401)
+  useEffect(() => {
+    const handleAuthRequired = () => {
+      setAuthChecked(true);
+      setAuthRequired(true);
+      setAuthenticated(false);
+      setLoadError("");
+      setLoading(false);
+    };
+
+    window.addEventListener(AUTH_REQUIRED_EVENT, handleAuthRequired);
+    return () => {
+      window.removeEventListener(AUTH_REQUIRED_EVENT, handleAuthRequired);
+    };
+  }, []);
+
+  const hasRunningProject = useMemo(() => {
+    if (!data) return false;
+    return (
       data.queue.activeCount > 0 ||
       data.queue.queuedCount > 0 ||
       data.projects.some((p) =>
@@ -62,14 +121,43 @@ export const App: React.FC = () => {
           "dang-ghep-logo-va-dung-phim",
           "dang-kiem-dinh-logo",
         ].includes(p.status)
-      );
+      )
+    );
+  }, [data]);
 
-    if (!hasRunningProject) return;
+  // Tự động cập nhật tiến trình thời gian thực khi đã đăng nhập, không có lỗi kết nối và có dự án đang chạy
+  useEffect(() => {
+    if (!hasRunningProject || loadError) return;
+    if (authRequired && !authenticated) return;
+
     const timer = setInterval(() => {
-      refreshData();
+      void refreshData();
     }, 2500);
     return () => clearInterval(timer);
-  }, [data, refreshData]);
+  }, [hasRunningProject, loadError, authRequired, authenticated, refreshData]);
+
+  const handleLoginSuccess = useCallback(async () => {
+    setAuthenticated(true);
+    setAuthChecked(true);
+    setLoadError("");
+    setLoading(true);
+    await refreshData();
+  }, [refreshData]);
+
+  const handleLogout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await api.logoutAdmin();
+    } catch {
+      // Kể cả khi phiên đã hết hạn phía máy chủ, vẫn đưa giao diện về màn hình đăng nhập
+    } finally {
+      setData(null);
+      setAuthenticated(false);
+      setLoadError("");
+      setLoggingOut(false);
+    }
+  };
 
   const handleOpenQuickCreate = () => {
     setCreateMode("nhanh");
@@ -99,6 +187,10 @@ export const App: React.FC = () => {
     );
   }
 
+  if (authChecked && authRequired && !authenticated) {
+    return <LoginGate onSuccess={handleLoginSuccess} />;
+  }
+
   if (loadError || !data) {
     return (
       <div className="min-h-screen bg-slate-950 flex items-center justify-center p-6">
@@ -107,8 +199,8 @@ export const App: React.FC = () => {
           <p className="text-xs text-rose-300">{loadError}</p>
           <button
             type="button"
-            onClick={refreshData}
-            className="px-4 py-2 rounded-xl bg-amber-500 text-slate-950 font-bold text-xs cursor-pointer"
+            onClick={() => void checkAuthAndBootstrap()}
+            className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer transition"
           >
             Thử kết nối lại
           </button>
@@ -135,6 +227,21 @@ export const App: React.FC = () => {
 
       <main className="flex-1 min-w-0 px-3.5 py-4 sm:p-6 lg:p-8 pb-24 md:pb-10 overflow-x-hidden">
         <div className="max-w-7xl mx-auto">
+          {authRequired && (
+            <div className="flex justify-end mb-3">
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={handleLogout}
+                title="Đăng xuất phiên quản trị"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-800 hover:border-slate-700 text-[11px] font-bold text-slate-300 hover:text-amber-300 disabled:opacity-50 transition cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5 shrink-0" />
+                <span>{loggingOut ? "Đang đăng xuất..." : "Đăng xuất"}</span>
+              </button>
+            </div>
+          )}
+
           {activeSection === "trang-chu" && (
             <HomeView
               settings={data.settings}

@@ -92,14 +92,122 @@ function foldVietnameseDiacritics(str: string): string {
     .replace(/Đ/g, "D");
 }
 
+function redactSecretText(message: string, secrets: Array<string | undefined> = []): string {
+  let out = message || "";
+  for (const secret of secrets) {
+    const clean = secret?.trim();
+    if (clean && clean.length >= 6) {
+      out = out.split(clean).join("[REDACTED]");
+    }
+  }
+  out = out
+    .replace(/\bBearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z_\-]{10,}\b/g, "[REDACTED]")
+    .replace(/\bvn_(?:sk|test)_[0-9A-Za-z_\-]{6,}\b/g, "[REDACTED]");
+  return out;
+}
+
+const VIETNAMESE_DIACRITIC_RE =
+  /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/gi;
+
+const VIETNAMESE_UNIQUE_CHAR_RE =
+  /[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/i;
+
+const FOOD_OR_DRINK_HINT_RE =
+  /(trà|cà phê|coffee|cafe|nước ép|sinh tố|trà sữa|matcha|latte|đồ uống|giải khát|nước ngọt|sữa hạt|món|nhà hàng|lẩu|nướng|bánh|phở|bún|cơm|pizza|burger|ẩm thực|quán ăn|set ăn)/iu;
+
+function isPredominantlyVietnamese(text: string): boolean {
+  const withoutQuotes = text.replace(/"[^"]*"|'[^']*'|“[^”]*”/g, " ");
+  const letters = withoutQuotes.match(/\p{L}/gu);
+  if (!letters || letters.length === 0) return false;
+  const diacritics = withoutQuotes.match(VIETNAMESE_DIACRITIC_RE);
+  const diacriticCount = diacritics ? diacritics.length : 0;
+  const ratio = diacriticCount / letters.length;
+
+  if (diacriticCount >= 2 && ratio >= 0.04) return true;
+  if (VIETNAMESE_UNIQUE_CHAR_RE.test(withoutQuotes) && ratio >= 0.025) return true;
+  return false;
+}
+
 /**
- * Loại bỏ tên riêng của nhân vật và các cụm từ "sao chép khuôn mặt người thật" khỏi prompt tiếng Anh
- * gửi tới mô hình tạo video, đảm bảo chỉ tham chiếu thần thái, nét mặt, kiểu tóc, màu da của nhân vật hư cấu,
- * tránh lỗi `400 Input blocked: real people's names or likenesses`.
+ * Đảm bảo phần mô tả hành động cảnh quay (`sceneActionEn`) gửi sang mô hình tạo video
+ * luôn là tiếng Anh thương mại chuẩn xác — không bao giờ rò rỉ câu văn tiếng Việt thô từ `visualDescriptionVi`.
  */
+export function resolveEnglishSceneAction(
+  sceneActionEn: string | undefined,
+  sceneVisualVi: string | undefined,
+  fallbackContext: {
+    productName: string;
+    isFashion: boolean;
+    sceneIndex: number;
+    totalScenes: number;
+    cameraAngleLabel?: string;
+    industryGroup?: ProductItem["industryGroup"];
+  }
+): string {
+  const candidate = (sceneActionEn || "").replace(/\s+/g, " ").trim();
+  const viRef = (sceneVisualVi || "").replace(/\s+/g, " ").trim();
+
+  const matchesViVerbatim =
+    Boolean(candidate) &&
+    Boolean(viRef) &&
+    candidate.toLowerCase() === viRef.toLowerCase() &&
+    VIETNAMESE_DIACRITIC_RE.test(candidate);
+
+  if (candidate && !matchesViVerbatim && !isPredominantlyVietnamese(candidate)) {
+    return candidate;
+  }
+
+  const idx = Math.max(0, fallbackContext.sceneIndex);
+  const total = Math.max(1, fallbackContext.totalScenes);
+  const isOpening = idx === 0;
+  const isClosing = total > 1 && idx >= total - 1;
+
+  const angleHint =
+    fallbackContext.cameraAngleLabel &&
+    !isPredominantlyVietnamese(fallbackContext.cameraAngleLabel)
+      ? ` Framed in ${fallbackContext.cameraAngleLabel.trim()}.`
+      : "";
+
+  const isFoodOrDrink =
+    fallbackContext.industryGroup === "do-uong" ||
+    fallbackContext.industryGroup === "nha-hang-dich-vu" ||
+    FOOD_OR_DRINK_HINT_RE.test(
+      `${fallbackContext.productName || ""} ${viRef}`
+    );
+
+  if (fallbackContext.isFashion) {
+    if (isOpening) {
+      return `Commercial fashion lookbook opening shot in Vietnam: the model wears the exact uploaded fashion garment in a bright sunlit studio or resort setting, posing gracefully with warm confident poise.${angleHint}`;
+    }
+    if (isClosing) {
+      return `Closing hero fashion commercial shot: poised confident framing of the smiling Vietnamese model wearing the exact uploaded fashion outfit with graceful natural movement.${angleHint}`;
+    }
+    return `Detailed fashion showcase shot: the model wearing the exact uploaded garment turns gently to highlight its flattering silhouette, neckline or straps, fabric drape, and true colors.${angleHint}`;
+  }
+
+  if (isFoodOrDrink) {
+    if (isOpening) {
+      return `Commercial lifestyle opening shot in Vietnam: appetizing presentation of the uploaded food or beverage product in warm natural lighting inside a bright inviting cafe or dining setting.${angleHint}`;
+    }
+    if (isClosing) {
+      return `Closing hero food and beverage shot: crisp presentation of the uploaded product with a warm welcoming presenter gesture in an inviting lifestyle ambiance.${angleHint}`;
+    }
+    return `Lifestyle food and beverage showcase shot highlighting freshness, texture, and authentic serving appeal with smooth natural camera movement.${angleHint}`;
+  }
+
+  if (isOpening) {
+    return `Commercial opening shot in Vietnam: the presenter naturally introduces the exact uploaded packaged product toward the camera in an inviting studio or store environment.${angleHint}`;
+  }
+  if (isClosing) {
+    return `Closing hero commercial shot: crisp presentation of the exact uploaded product held by the smiling Vietnamese presenter gesturing warmly.${angleHint}`;
+  }
+  return `Detailed product showcase shot highlighting the exact uploaded product packaging, finish, and authentic lifestyle context with smooth commercial movement.${angleHint}`;
+}
+
 /**
- * Chuẩn hóa câu lệnh kỹ thuật gửi sang Kling AI / Gemini Omni để vượt qua hệ thống Risk Control (`Failure to pass the risk control system`)
- * mà TUYỆT ĐỐI GIỮ NGUYÊN 100% thiết kế thật của sản phẩm trong ảnh tham chiếu (KHÔNG BAO GIỜ bịa thêm khăn sarong, chân váy hay áo phụ!).
+ * Chuẩn hóa câu lệnh kỹ thuật gửi sang Kling AI / Gemini Omni để giảm nguy cơ kích hoạt nhầm Risk Control (`Failure to pass the risk control system`)
+ * trong khi bám sát thiết kế thật của sản phẩm trong ảnh tham chiếu (không tự ý thêm khăn sarong, chân váy hay áo phụ).
  * - Loại bỏ các cụm từ dễ bị bộ lọc dịch máy hiểu nhầm thành hành vi cởi đồ ("discard clothing") hoặc mô tả nhạy cảm ("sheer mesh cups", "dây buộc", "on her body").
  */
 export function sanitizePromptForBroadcastSafety(rawPrompt: string): string {
@@ -142,15 +250,32 @@ export function sanitizePromptForBroadcastSafety(rawPrompt: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+const CRITICAL_CLOSING_CLAUSE_RE =
+  /^(?:MOUTH RULE:|NO LOGOS:|VIETNAMESE LIP-SYNC DIALOGUE:|Audio:\s*Off-camera)/i;
+
+function trimToLimits(text: string, maxChars: number, maxUtf8Bytes: number): string {
+  let sliced = text.slice(0, Math.max(0, maxChars)).trim();
+  while (
+    Buffer.byteLength(sliced, "utf8") > maxUtf8Bytes &&
+    sliced.length > 0
+  ) {
+    const step = sliced.length > 100 ? 40 : 10;
+    sliced = sliced.slice(0, Math.max(0, sliced.length - step)).trim();
+  }
+  return sliced;
+}
+
 /**
  * Đảm bảo kích thước câu lệnh luôn gọn sắc nét dưới ngưỡng giới hạn 2500 ký tự / byte của Kling AI và tối ưu độ bám sát cho Gemini Omni.
+ * Ưu tiên giữ lại các mệnh đề chốt quan trọng ở cuối (`MOUTH RULE:`, `NO LOGOS:`, `VIETNAMESE LIP-SYNC DIALOGUE:`, `Audio: Off-camera`)
+ * khi bắt buộc phải rút gọn phần thân câu lệnh.
  */
 export function enforceMaxVideoPromptLength(
   rawPrompt: string,
   maxChars = 1900,
   maxUtf8Bytes = 2150
 ): string {
-  let clean = rawPrompt.replace(/\s+/g, " ").trim();
+  const clean = rawPrompt.replace(/\s+/g, " ").trim();
   if (
     clean.length <= maxChars &&
     Buffer.byteLength(clean, "utf8") <= maxUtf8Bytes
@@ -158,7 +283,71 @@ export function enforceMaxVideoPromptLength(
     return clean;
   }
 
-  const sentences = clean.split(/(?<=[.!?])\s+/);
+  const sentences = clean.split(/(?<=[.!?])\s+/).filter(Boolean);
+  const bodySentences: string[] = [];
+  const prioritySentences: string[] = [];
+
+  for (const s of sentences) {
+    if (CRITICAL_CLOSING_CLAUSE_RE.test(s) || prioritySentences.length > 0) {
+      prioritySentences.push(s);
+    } else {
+      bodySentences.push(s);
+    }
+  }
+
+  // Nếu chỉ có các mệnh đề chốt hoặc toàn bộ đều là nội dung thường
+  if (prioritySentences.length > 0 && bodySentences.length > 0) {
+    // Ưu tiên giữ NO LOGOS: và MOUTH RULE: (nếu phần priority vẫn quá dài, chọn từ các câu khóa ngắn nhất)
+    let tailText = prioritySentences.join(" ");
+    if (
+      tailText.length > maxChars - 120 ||
+      Buffer.byteLength(tailText, "utf8") > maxUtf8Bytes - 160
+    ) {
+      const compactPriority = prioritySentences.filter((s) =>
+        /^(?:NO LOGOS:|MOUTH RULE:)/i.test(s)
+      );
+      tailText = (compactPriority.length > 0 ? compactPriority : prioritySentences).join(" ");
+    }
+    if (
+      tailText.length > maxChars ||
+      Buffer.byteLength(tailText, "utf8") > maxUtf8Bytes
+    ) {
+      tailText = trimToLimits(tailText, Math.max(0, maxChars - 1), maxUtf8Bytes);
+      return tailText.endsWith(".") ? tailText : `${tailText}.`;
+    }
+
+    const bodyMaxChars = maxChars - tailText.length - 1;
+    const bodyMaxBytes = maxUtf8Bytes - Buffer.byteLength(tailText, "utf8") - 1;
+
+    let bodyAcc = "";
+    for (const s of bodySentences) {
+      const candidate = bodyAcc ? `${bodyAcc} ${s}` : s;
+      if (
+        candidate.length > bodyMaxChars ||
+        Buffer.byteLength(candidate, "utf8") > bodyMaxBytes
+      ) {
+        break;
+      }
+      bodyAcc = candidate;
+    }
+
+    if (!bodyAcc && bodyMaxChars >= 60 && bodyMaxBytes >= 60) {
+      const rawBody = bodySentences.join(" ");
+      let cut = trimToLimits(rawBody, bodyMaxChars - 1, bodyMaxBytes - 1);
+      if (cut.length > 0) {
+        bodyAcc = cut.endsWith(".") ? cut : `${cut}.`;
+      }
+    }
+
+    const combined = bodyAcc ? `${bodyAcc} ${tailText}` : tailText;
+    if (
+      combined.length <= maxChars &&
+      Buffer.byteLength(combined, "utf8") <= maxUtf8Bytes
+    ) {
+      return combined;
+    }
+  }
+
   let acc = "";
   for (const s of sentences) {
     const candidate = acc ? `${acc} ${s}` : s;
@@ -176,11 +365,8 @@ export function enforceMaxVideoPromptLength(
   }
 
   // Cắt an toàn theo ký tự nếu chỉ có 1 câu quá dài
-  let sliced = clean.slice(0, maxChars);
-  while (Buffer.byteLength(sliced, "utf8") > maxUtf8Bytes && sliced.length > 100) {
-    sliced = sliced.slice(0, sliced.length - 40);
-  }
-  return `${sliced.trim()}.`;
+  const sliced = trimToLimits(clean, Math.max(0, maxChars - 1), Math.max(0, maxUtf8Bytes - 1));
+  return sliced.endsWith(".") ? sliced : `${sliced}.`;
 }
 
 export function sanitizeVideoPromptForFictionalCharacter(
@@ -235,6 +421,8 @@ export function buildSceneVideoPrompt(params: {
   performanceStyle: PerformanceStyle;
   cameraAngle: CameraAngleId;
   visualEffect: VisualEffectId;
+  sceneIndex?: number;
+  totalScenes?: number;
 }): string {
   const syncMode: VoiceSyncMode = params.syncMode || "thuyet-minh-tvc";
   const exprEn = EXPRESSION_EN_MAP[params.expression] || "confident radiant smile";
@@ -260,33 +448,48 @@ export function buildSceneVideoPrompt(params: {
   );
 
   const isFashion = isWearableFashionProduct(params.product);
+  const cameraPromptEn = getCameraPromptEn(params.cameraAngle);
 
-  const charClause = `CHARACTER CONTINUITY LOCK: Keep the exact same adult person from the uploaded character portrait across every scene — match 100% identical face shape, eyes, brows, nose, lips, skin tone, and hairstyle (${safeCharTraitPrompt}). Performance: ${exprEn}, ${styleEn}.`;
+  // Ràng buộc nhất quán mạnh mẽ theo ảnh tham chiếu (lưu ý mô hình sinh video có tính xác suất nên không cam kết tuyệt đối 100%).
+  const charClause = `CHARACTER CONTINUITY LOCK: Keep the same adult person from the uploaded character portrait across every scene — closely match the uploaded reference face shape, eyes, brows, nose, lips, skin tone, and hairstyle (${safeCharTraitPrompt}). Performance: ${exprEn}, ${styleEn}.`;
 
   const outfitClause = isFashion
-    ? `FASHION WARDROBE LOCK (100% EXACT UPLOADED PRODUCT): The model wears the exact uploaded fashion product${
+    ? `FASHION WARDROBE LOCK (EXACT UPLOADED PRODUCT): The model wears the exact uploaded fashion product${
         params.product.wearableGarmentPromptEn
           ? ` (${params.product.wearableGarmentPromptEn})`
           : ""
-      } in a bright sunlit commercial fashion lookbook setting. Match 100% of the uploaded product image's exact color, floral lace/fabric pattern, straps, ribbon ties, neckline, cut, and silhouette. Strictly DO NOT invent, redesign, modify, cover up, or add any extra skirt, sarong, shirt, apron, or flowers not present in the uploaded product image.`
+      } in a bright sunlit commercial fashion lookbook setting. Closely match the uploaded product image's exact color, floral lace/fabric pattern, straps, ribbon ties, neckline, cut, and silhouette. Strictly DO NOT invent, redesign, modify, cover up, or add any extra skirt, sarong, shirt, apron, or flowers not present in the uploaded product image.`
     : params.outfit
     ? `Wardrobe: ${params.outfit.consistencyPrompt}; if wearing an apron or vest, pair over a plain white short-sleeve crew-neck t-shirt with no extra stickers.`
-    : "Neat contemporary commercial wardrobe kept identical across scenes.";
+    : "Neat contemporary commercial wardrobe kept consistent across scenes.";
 
   const productClause = isFashion
-    ? `Garment continuity: Keep this exact uploaded outfit 100% unchanged and consistent across all scenes.`
-    : `EXACT PRODUCT LOCK: Feature the 100% exact uploaded product "${
+    ? `Garment continuity: Keep this exact uploaded outfit unchanged and consistent across all scenes.`
+    : `EXACT PRODUCT LOCK: Feature the exact uploaded product "${
         params.product.name
       }"${
         params.product.brandName ? ` by "${params.product.brandName}"` : ""
-      } keeping its exact packaging shape, colors, container, and label from the uploaded product image without inventing or altering anything.`;
+      } closely matching its packaging shape, colors, container, and label from the uploaded product image without inventing, redesigning, or altering details.`;
 
-  const cameraClause = `Camera: ${getCameraPromptEn(params.cameraAngle)}, ${getEffectPromptEn(
+  const cameraClause = `Camera: ${cameraPromptEn}, ${getEffectPromptEn(
     params.visualEffect
   )}, single continuous commercial shot.`;
 
+  const resolvedActionEn = resolveEnglishSceneAction(
+    params.sceneActionEn,
+    params.sceneVisualVi,
+    {
+      productName: params.product.name,
+      isFashion,
+      sceneIndex: params.sceneIndex ?? 0,
+      totalScenes: params.totalScenes ?? 1,
+      cameraAngleLabel: cameraPromptEn,
+      industryGroup: params.product.industryGroup,
+    }
+  );
+
   let actionCleaned = enforceMaxVideoPromptLength(
-    params.sceneActionEn || params.sceneVisualVi,
+    resolvedActionEn,
     260,
     320
   );
@@ -492,6 +695,8 @@ export function buildFactGroundedDraftPlan(params: {
           : params.performanceStyle,
         cameraAngle,
         visualEffect,
+        sceneIndex: idx,
+        totalScenes: durations.length,
       }),
       cameraAngle,
       visualEffect,
@@ -694,48 +899,87 @@ QUY TẮC BẮT BUỘC:
 
   inputParts.push({ type: "text", text: promptText });
 
-  const interaction = await client.interactions.create({
-    model: "gemini-4-hydrogen",
-    input: inputParts as never,
-    response_format: {
-      type: "text",
-      mime_type: "application/json",
-      schema,
-    } as never,
-  });
+  let interaction: Awaited<ReturnType<typeof client.interactions.create>>;
+  try {
+    interaction = await client.interactions.create({
+      model: "gemini-4-hydrogen",
+      input: inputParts as never,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema,
+      } as never,
+    });
+  } catch (err) {
+    const safeMsg = redactSecretText(
+      err instanceof Error ? err.message : String(err),
+      [cfg.geminiApiKey]
+    );
+    throw new Error(
+      `Không thể kết nối Google Gemini để viết kịch bản tự động: ${
+        safeMsg || "Lỗi kết nối tạm thời"
+      }. Vui lòng kiểm tra khóa API và thử lại.`
+    );
+  }
 
-  const rawJson = interaction.output_text || "{}";
-  const parsed = JSON.parse(rawJson) as {
-    hook: string;
-    intro: string;
-    benefits: string;
-    differentiator: string;
-    cta: string;
-    scenes: Array<{
-      title: string;
-      narrationText: string;
-      subtitleText: string;
-      visualDescriptionVi: string;
-      sceneActionEn: string;
-      cameraAngle: CameraAngleId;
-      visualEffect: VisualEffectId;
-      characterMovement: string;
+  const rawJson = (interaction.output_text || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  if (!rawJson) {
+    throw new Error(
+      "Google Gemini không trả về nội dung kịch bản. Vui lòng thử tạo lại kịch bản."
+    );
+  }
+
+  type GeneratedScriptPayload = {
+    hook?: string;
+    intro?: string;
+    benefits?: string;
+    differentiator?: string;
+    cta?: string;
+    scenes?: Array<{
+      title?: string;
+      narrationText?: string;
+      subtitleText?: string;
+      visualDescriptionVi?: string;
+      sceneActionEn?: string;
+      cameraAngle?: CameraAngleId;
+      visualEffect?: VisualEffectId;
+      characterMovement?: string;
     }>;
   };
+
+  let parsed: GeneratedScriptPayload;
+  try {
+    const candidate = JSON.parse(rawJson) as unknown;
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+      throw new Error("Root JSON is not an object");
+    }
+    parsed = candidate as GeneratedScriptPayload;
+  } catch {
+    throw new Error(
+      "Phản hồi kịch bản từ Google Gemini không đúng định dạng JSON hợp lệ. Vui lòng thử tạo lại kịch bản."
+    );
+  }
 
   const rawScenes = Array.isArray(parsed.scenes) && parsed.scenes.length > 0 ? parsed.scenes : [];
   const transitionDefault: SceneTransitionId = effectiveTemplate?.transition || "hoa-mo-muot";
 
   const scenes: VideoScene[] = sceneDurations.map((dur, idx) => {
     const item = rawScenes[idx] || rawScenes[rawScenes.length - 1];
-    const rawCamera: CameraAngleId = validCameraIds.includes(item?.cameraAngle)
-      ? item.cameraAngle
-      : "trung-canh";
+    const rawCamera: CameraAngleId =
+      item?.cameraAngle && validCameraIds.includes(item.cameraAngle)
+        ? item.cameraAngle
+        : "trung-canh";
     const cameraAngle: CameraAngleId =
       isFashion && rawCamera === "sieu-can-canh-san-pham" ? "trung-canh" : rawCamera;
-    const visualEffect: VisualEffectId = validEffectIds.includes(item?.visualEffect)
-      ? item.visualEffect
-      : "anh-sang-dien-anh";
+    const visualEffect: VisualEffectId =
+      item?.visualEffect && validEffectIds.includes(item.visualEffect)
+        ? item.visualEffect
+        : "anh-sang-dien-anh";
     const narrationText = (item?.narrationText || parsed.cta || "").trim();
     const subtitleText = (item?.subtitleText || narrationText).trim();
     const visualVi = (item?.visualDescriptionVi || `Cảnh quảng cáo ${params.product.name}`).trim();
@@ -750,7 +994,7 @@ QUY TẮC BẮT BUỘC:
       visualDescriptionVi: visualVi,
       aiVideoPrompt: buildSceneVideoPrompt({
         sceneVisualVi: visualVi,
-        sceneActionEn: item?.sceneActionEn || visualVi,
+        sceneActionEn: item?.sceneActionEn || "",
         narrationText,
         syncMode: params.syncMode,
         character: params.character,
@@ -762,6 +1006,8 @@ QUY TẮC BẮT BUỘC:
           : params.performanceStyle,
         cameraAngle,
         visualEffect,
+        sceneIndex: idx,
+        totalScenes: sceneDurations.length,
       }),
       cameraAngle,
       visualEffect,

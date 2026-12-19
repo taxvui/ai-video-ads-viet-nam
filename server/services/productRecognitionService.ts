@@ -13,6 +13,52 @@ import type {
   ProductRecognitionResult,
 } from "../../shared/types";
 
+function safeParseJsonObject<T>(raw: string | undefined): T | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (!cleaned) return null;
+  try {
+    const parsed = JSON.parse(cleaned) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as T;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeValidCropBox(
+  box: unknown
+): { ymin: number; xmin: number; ymax: number; xmax: number } | null {
+  if (!box || typeof box !== "object") return null;
+  const b = box as Record<string, unknown>;
+  const { ymin, xmin, ymax, xmax } = b;
+  if (
+    typeof ymin !== "number" ||
+    typeof xmin !== "number" ||
+    typeof ymax !== "number" ||
+    typeof xmax !== "number"
+  ) {
+    return null;
+  }
+  if (
+    !Number.isFinite(ymin) ||
+    !Number.isFinite(xmin) ||
+    !Number.isFinite(ymax) ||
+    !Number.isFinite(xmax)
+  ) {
+    return null;
+  }
+  if (ymin < 0 || xmin < 0 || ymax > 1000 || xmax > 1000) return null;
+  if (!(ymin < ymax && xmin < xmax)) return null;
+  return { ymin, xmin, ymax, xmax };
+}
+
 const SWIMWEAR_OR_SENSITIVE_FASHION_RE =
   /(áo tắm|bikini|đồ bơi|nội y|đồ lót|đồ ngủ|swimwear|swimsuit|lingerie|bralette|two-piece)/iu;
 
@@ -311,9 +357,12 @@ Yêu cầu quan trọng:
       } as never,
     });
 
-    const parsed = JSON.parse(interaction.output_text || "{}") as Partial<
-      ProductRecognitionResult
-    >;
+    const parsed = safeParseJsonObject<Partial<ProductRecognitionResult>>(
+      interaction.output_text
+    );
+    if (!parsed) {
+      return heuristicRecognizeProduct(nameHint);
+    }
 
     const industryGroup: IndustryGroupId = validGroups.includes(
       parsed.industryGroup as IndustryGroupId
@@ -335,15 +384,27 @@ Yêu cầu quan trọng:
       industryLabelVi: getIndustryLabelVi(industryGroup),
       isWearableFashion,
       detectedCategoryVi:
-        (parsed.detectedCategoryVi || "").trim() ||
-        getIndustryLabelVi(industryGroup),
+        (typeof parsed.detectedCategoryVi === "string"
+          ? parsed.detectedCategoryVi.trim()
+          : "") || getIndustryLabelVi(industryGroup),
       suggestedNameVi:
-        (parsed.suggestedNameVi || "").trim() ||
+        (typeof parsed.suggestedNameVi === "string"
+          ? parsed.suggestedNameVi.trim()
+          : "") ||
         nameHint.trim() ||
         "Sản phẩm thời trang mới",
-      visualHighlightsVi: (parsed.visualHighlightsVi || "").trim(),
-      suggestedBenefitsVi: (parsed.suggestedBenefitsVi || "").trim(),
-      wearableGarmentPromptEn: (parsed.wearableGarmentPromptEn || "").trim(),
+      visualHighlightsVi:
+        typeof parsed.visualHighlightsVi === "string"
+          ? parsed.visualHighlightsVi.trim()
+          : "",
+      suggestedBenefitsVi:
+        typeof parsed.suggestedBenefitsVi === "string"
+          ? parsed.suggestedBenefitsVi.trim()
+          : "",
+      wearableGarmentPromptEn:
+        typeof parsed.wearableGarmentPromptEn === "string"
+          ? parsed.wearableGarmentPromptEn.trim()
+          : "",
       suggestedTemplateId,
       suggestedGender:
         parsed.suggestedGender === "nam" || parsed.suggestedGender === "unisex"
@@ -352,7 +413,7 @@ Yêu cầu quan trọng:
       hasHumanFaceOrWatermarkInPhoto: Boolean(
         parsed.hasHumanFaceOrWatermarkInPhoto
       ),
-      garmentCropBox: parsed.garmentCropBox || null,
+      garmentCropBox: normalizeValidCropBox(parsed.garmentCropBox),
     };
   } catch {
     return heuristicRecognizeProduct(nameHint);
@@ -367,29 +428,45 @@ export async function createCleanGarmentReferenceCutout(
   sourceImagePath: string,
   cropBox: { ymin: number; xmin: number; ymax: number; xmax: number } | null
 ): Promise<{ filePath: string; publicUrl: string } | null> {
-  if (!cropBox || !sourceImagePath || !fs.existsSync(sourceImagePath)) {
+  const validBox = normalizeValidCropBox(cropBox);
+  if (!validBox || !sourceImagePath || !fs.existsSync(sourceImagePath)) {
     return null;
   }
 
   try {
-    const meta = await sharp(sourceImagePath).metadata();
+    const orientedBuf = await sharp(sourceImagePath).rotate().toBuffer();
+    const meta = await sharp(orientedBuf).metadata();
     const imgW = meta.width || 0;
     const imgH = meta.height || 0;
-    if (imgW < 120 || imgH < 120) return null;
+    if (
+      !Number.isFinite(imgW) ||
+      !Number.isFinite(imgH) ||
+      imgW < 120 ||
+      imgH < 120
+    ) {
+      return null;
+    }
 
     const clamp01 = (v: number) => Math.max(0, Math.min(1, v / 1000));
-    const topRatio = clamp01(cropBox.ymin);
-    const leftRatio = Math.max(0, clamp01(cropBox.xmin) - 0.03);
-    const bottomRatio = Math.min(1, clamp01(cropBox.ymax) + 0.03);
-    const rightRatio = Math.min(1, clamp01(cropBox.xmax) + 0.03);
+    const topRatio = clamp01(validBox.ymin);
+    const leftRatio = Math.max(0, clamp01(validBox.xmin) - 0.03);
+    const bottomRatio = Math.min(1, clamp01(validBox.ymax) + 0.03);
+    const rightRatio = Math.min(1, clamp01(validBox.xmax) + 0.03);
 
-    const left = Math.round(leftRatio * imgW);
-    const top = Math.round(topRatio * imgH);
-    const width = Math.round((rightRatio - leftRatio) * imgW);
-    const height = Math.round((bottomRatio - topRatio) * imgH);
+    const left = Math.max(0, Math.min(imgW - 1, Math.round(leftRatio * imgW)));
+    const top = Math.max(0, Math.min(imgH - 1, Math.round(topRatio * imgH)));
+    const right = Math.max(left + 1, Math.min(imgW, Math.round(rightRatio * imgW)));
+    const bottom = Math.max(top + 1, Math.min(imgH, Math.round(bottomRatio * imgH)));
+    const width = right - left;
+    const height = bottom - top;
 
-    // Đảm bảo vùng cắt đủ lớn bao trọn trang phục (>= 30% kích thước ảnh)
-    if (width < imgW * 0.3 || height < imgH * 0.3) {
+    // Đảm bảo vùng cắt đủ lớn bao trọn trang phục (>= 30% kích thước ảnh) và nằm gọn trong khung ảnh
+    if (
+      width < imgW * 0.3 ||
+      height < imgH * 0.3 ||
+      left + width > imgW ||
+      top + height > imgH
+    ) {
       return null;
     }
 
@@ -400,13 +477,8 @@ export async function createCleanGarmentReferenceCutout(
       .slice(0, 10);
 
     const outPath = path.join(DIRS.uploadsProducts, `prod_garment_${hash}.png`);
-    await sharp(sourceImagePath)
-      .extract({
-        left: Math.max(0, left),
-        top: Math.max(0, top),
-        width: Math.min(imgW - Math.max(0, left), width),
-        height: Math.min(imgH - Math.max(0, top), height),
-      })
+    await sharp(orientedBuf)
+      .extract({ left, top, width, height })
       .png()
       .toFile(outPath);
 
@@ -430,7 +502,15 @@ export async function enrichProductWithAutoRecognition(
     return product;
   }
 
-  const imgBuf = fs.readFileSync(product.productImagePath);
+  let imgBuf: Buffer;
+  try {
+    imgBuf = fs.readFileSync(product.productImagePath);
+  } catch {
+    return product;
+  }
+  if (!imgBuf || imgBuf.length === 0) {
+    return product;
+  }
   const rec = await recognizeProductFromImageBuffer(
     imgBuf,
     "image/png",

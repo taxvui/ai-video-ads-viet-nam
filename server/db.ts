@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
 import path from "node:path";
-import { DIRS, ensureStorageDirs } from "./paths";
+import { DIRS, STORAGE_DIR, ensureStorageDirs } from "./paths";
 import type {
   AICharacter,
   AIOutfit,
@@ -17,10 +18,14 @@ import { DEFAULT_VOICE_ID } from "../shared/catalogs";
 ensureStorageDirs();
 
 const DB_PATH = path.join(DIRS.db, "ai_video_ads_vn.sqlite");
+const BACKUPS_DIR = path.join(STORAGE_DIR, "backups");
+const dbExistedBeforeOpen = fs.existsSync(DB_PATH) && fs.statSync(DB_PATH).size > 0;
 export const db = new DatabaseSync(DB_PATH);
 
 db.exec(`
   PRAGMA journal_mode = WAL;
+  PRAGMA busy_timeout = 5000;
+  PRAGMA synchronous = NORMAL;
   PRAGMA foreign_keys = ON;
 
   CREATE TABLE IF NOT EXISTS characters (
@@ -82,7 +87,160 @@ db.exec(`
     remote_voice_id TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+  );
 `);
+
+let transactionDepth = 0;
+
+export function withTransaction<T>(fn: () => T): T {
+  const isOuter = transactionDepth === 0;
+  const savepointName = `sp_${transactionDepth}`;
+  transactionDepth += 1;
+
+  db.exec(isOuter ? "BEGIN" : `SAVEPOINT ${savepointName}`);
+  try {
+    const result = fn();
+    db.exec(isOuter ? "COMMIT" : `RELEASE SAVEPOINT ${savepointName}`);
+    return result;
+  } catch (err) {
+    try {
+      if (isOuter) {
+        db.exec("ROLLBACK");
+      } else {
+        db.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+        db.exec(`RELEASE SAVEPOINT ${savepointName}`);
+      }
+    } catch {
+      // Preserve the original error if rollback itself fails
+    }
+    throw err;
+  } finally {
+    transactionDepth -= 1;
+  }
+}
+
+function escapeSqlStringLiteral(value: string): string {
+  return value.replace(/'/g, "''");
+}
+
+function sanitizeBackupLabel(label: string): string {
+  return (
+    label
+      .replace(/[^a-zA-Z0-9_-]/g, "_")
+      .replace(/_+/g, "_")
+      .replace(/^_|_$/g, "") || "backup"
+  );
+}
+
+export function backupDatabase(label = "backup"): string {
+  fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+  const safeLabel = sanitizeBackupLabel(label);
+  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+  let backupPath = path.join(BACKUPS_DIR, `${safeLabel}_${timestamp}.sqlite`);
+  let suffix = 1;
+  while (fs.existsSync(backupPath)) {
+    backupPath = path.join(BACKUPS_DIR, `${safeLabel}_${timestamp}_${suffix}.sqlite`);
+    suffix += 1;
+  }
+
+  db.exec(`VACUUM INTO '${escapeSqlStringLiteral(backupPath)}'`);
+  return backupPath;
+}
+
+export function checkDatabaseIntegrity(): {
+  ok: boolean;
+  result: string;
+  dbSizeBytes: number;
+  journalMode: string;
+} {
+  const dbSizeBytes = fs.existsSync(DB_PATH) ? fs.statSync(DB_PATH).size : 0;
+  try {
+    const integrityRows = db.prepare("PRAGMA integrity_check").all() as Array<
+      Record<string, unknown>
+    >;
+    const result =
+      integrityRows
+        .map((row) => String(Object.values(row)[0] ?? ""))
+        .filter(Boolean)
+        .join("; ") || "unknown";
+    const journalRow = db.prepare("PRAGMA journal_mode").get() as
+      | { journal_mode?: string }
+      | undefined;
+    const journalMode = journalRow?.journal_mode ?? "unknown";
+    return {
+      ok: result.toLowerCase() === "ok",
+      result,
+      dbSizeBytes,
+      journalMode,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      result: err instanceof Error ? err.message : String(err),
+      dbSizeBytes,
+      journalMode: "unknown",
+    };
+  }
+}
+
+export function closeDatabase(): void {
+  try {
+    db.close();
+  } catch {
+    // Ignore errors when database is already closed
+  }
+}
+
+interface SchemaMigration {
+  version: number;
+  name: string;
+  up: () => void;
+}
+
+const SCHEMA_MIGRATIONS: SchemaMigration[] = [
+  {
+    version: 1,
+    name: "add_performance_indexes",
+    up: () => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_projects_status_updated ON projects(status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_exports_project_created ON exports(project_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_logos_sha256 ON logos(sha256_hash);
+        CREATE INDEX IF NOT EXISTS idx_products_updated ON products(updated_at DESC);
+      `);
+    },
+  },
+];
+
+function runSchemaMigrations(): void {
+  const appliedRows = db
+    .prepare("SELECT version FROM schema_migrations")
+    .all() as { version: number }[];
+  const appliedVersions = new Set(appliedRows.map((row) => row.version));
+
+  const pending = SCHEMA_MIGRATIONS.filter(
+    (migration) => !appliedVersions.has(migration.version)
+  ).sort((a, b) => a.version - b.version);
+
+  for (const migration of pending) {
+    if (dbExistedBeforeOpen) {
+      backupDatabase(`pre_migration_v${migration.version}`);
+    }
+    withTransaction(() => {
+      migration.up();
+      db.prepare(
+        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)"
+      ).run(migration.version, migration.name, new Date().toISOString());
+    });
+  }
+}
+
+runSchemaMigrations();
 
 export interface ServerAccountConfig {
   businessName: string;
@@ -118,6 +276,76 @@ const DEFAULT_CONFIG: ServerAccountConfig = {
   klingApiKey: "",
 };
 
+export interface SecretCipher {
+  encrypt(v: string): string;
+  decrypt(v: string): string;
+  isEncrypted(v: string): boolean;
+}
+
+const SECRET_CONFIG_KEYS = ["geminiApiKey", "vieneuApiKey", "klingApiKey"] as const;
+type SecretConfigKey = (typeof SECRET_CONFIG_KEYS)[number];
+
+let secretCipher: SecretCipher | null = null;
+
+export function configureSecretCipher(cipher: SecretCipher): void {
+  secretCipher = cipher;
+}
+
+function decryptSecretIfNeeded(value: string | undefined, key: SecretConfigKey): string {
+  if (!value) return "";
+  if (!secretCipher || !secretCipher.isEncrypted(value)) {
+    return value;
+  }
+  try {
+    return secretCipher.decrypt(value);
+  } catch (err) {
+    console.error(`[db] Không thể giải mã khóa bí mật "${key}":`, err);
+    return "";
+  }
+}
+
+function encryptSecretIfNeeded(value: string | undefined): string {
+  if (!value) return "";
+  if (!secretCipher || secretCipher.isEncrypted(value)) {
+    return value;
+  }
+  return secretCipher.encrypt(value);
+}
+
+export function migratePlaintextSecretsToEncrypted(): number {
+  if (!secretCipher) return 0;
+
+  const row = db
+    .prepare("SELECT value FROM kv_settings WHERE key = ?")
+    .get("server_account_config") as { value: string } | undefined;
+  if (!row) return 0;
+
+  const saved = JSON.parse(row.value) as Partial<ServerAccountConfig>;
+  let migratedCount = 0;
+
+  for (const key of SECRET_CONFIG_KEYS) {
+    const currentValue = saved[key];
+    if (
+      typeof currentValue === "string" &&
+      currentValue.trim().length > 0 &&
+      !secretCipher.isEncrypted(currentValue)
+    ) {
+      saved[key] = secretCipher.encrypt(currentValue);
+      migratedCount += 1;
+    }
+  }
+
+  if (migratedCount > 0) {
+    withTransaction(() => {
+      db.prepare(
+        "INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+      ).run("server_account_config", JSON.stringify(saved));
+    });
+  }
+
+  return migratedCount;
+}
+
 export function getServerConfig(): ServerAccountConfig {
   const row = db
     .prepare("SELECT value FROM kv_settings WHERE key = ?")
@@ -128,13 +356,17 @@ export function getServerConfig(): ServerAccountConfig {
       ? saved.defaultTtsProvider
       : DEFAULT_CONFIG.defaultTtsProvider;
 
+  const geminiApiKey = decryptSecretIfNeeded(saved.geminiApiKey, "geminiApiKey");
+  const vieneuApiKey = decryptSecretIfNeeded(saved.vieneuApiKey, "vieneuApiKey");
+  const klingApiKey = decryptSecretIfNeeded(saved.klingApiKey, "klingApiKey");
+
   return {
     ...DEFAULT_CONFIG,
     ...saved,
     defaultTtsProvider: validTts,
-    geminiApiKey: saved.geminiApiKey || process.env.GEMINI_API_KEY || "",
-    vieneuApiKey: saved.vieneuApiKey || process.env.VIENEU_API_KEY || "",
-    klingApiKey: saved.klingApiKey || process.env.KLING_API_KEY || "",
+    geminiApiKey: geminiApiKey || process.env.GEMINI_API_KEY || "",
+    vieneuApiKey: vieneuApiKey || process.env.VIENEU_API_KEY || "",
+    klingApiKey: klingApiKey || process.env.KLING_API_KEY || "",
   };
 }
 
@@ -148,6 +380,9 @@ export function saveServerConfig(patch: Partial<ServerAccountConfig>): ServerAcc
     ...existing,
     ...patch,
   };
+  for (const key of SECRET_CONFIG_KEYS) {
+    merged[key] = encryptSecretIfNeeded(merged[key]);
+  }
   db.prepare(
     "INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
   ).run("server_account_config", JSON.stringify(merged));
@@ -332,8 +567,10 @@ export function upsertProject(item: VideoProject): VideoProject {
 }
 
 export function deleteProject(id: string): void {
-  db.prepare("DELETE FROM exports WHERE project_id = ?").run(id);
-  db.prepare("DELETE FROM projects WHERE id = ?").run(id);
+  withTransaction(() => {
+    db.prepare("DELETE FROM exports WHERE project_id = ?").run(id);
+    db.prepare("DELETE FROM projects WHERE id = ?").run(id);
+  });
 }
 
 // Exports CRUD

@@ -55,8 +55,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onNavigate,
   onOpenProject,
 }) => {
-  const geminiConnected = Boolean(
-    settings?.providers.find((p) => p.id === "gemini")?.configured
+  const anyVideoConnected = Boolean(
+    settings?.providers.some(
+      (p) => (p.id === "gemini" || p.id === "kling") && p.configured
+    )
   );
 
   return (
@@ -115,7 +117,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       </section>
 
       {/* Thông báo trạng thái kết nối API minh bạch theo đúng Mục XV */}
-      {!geminiConnected ? (
+      {!anyVideoConnected ? (
         <section className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />

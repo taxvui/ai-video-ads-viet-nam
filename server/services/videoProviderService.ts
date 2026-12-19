@@ -175,6 +175,14 @@ function normalizeGeminiFileUri(uri: string): string {
   return uri;
 }
 
+function sanitizeProviderErrorMessage(raw: string): string {
+  return String(raw || "")
+    .replace(/AIza[A-Za-z0-9_-]{20,}/g, "[REDACTED_KEY]")
+    .replace(/vn_(?:sk|test)_[A-Za-z0-9_-]{8,}/g, "[REDACTED_KEY]")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, "Bearer [REDACTED]")
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[REDACTED_TOKEN]");
+}
+
 async function downloadGeminiVideoUri(
   ai: GoogleGenAI,
   apiKey: string,
@@ -196,15 +204,24 @@ async function downloadGeminiVideoUri(
     // Dự phòng tải trực tiếp qua HTTPS bên dưới nếu URI khác định dạng chuẩn
   }
 
-  // 2. Dự phòng tải trực tiếp qua endpoint alt=media của v1beta với khóa x-goog-api-key
+  // 2. Dự phòng tải trực tiếp qua endpoint alt=media của v1beta với khóa x-goog-api-key (chỉ cho phép host Google APIs để chống SSRF!)
   const downloadUrl = fileMatch
     ? `https://generativelanguage.googleapis.com/v1beta/files/${fileMatch[1]}:download?alt=media`
     : videoUri;
+
+  const parsedUrl = new URL(downloadUrl);
+  if (
+    parsedUrl.protocol !== "https:" ||
+    !parsedUrl.hostname.endsWith(".googleapis.com")
+  ) {
+    throw new Error("Từ chối tải tệp video từ địa chỉ ngoài miền Google APIs được phép.");
+  }
 
   const resp = await fetch(downloadUrl, {
     headers: {
       "x-goog-api-key": apiKey,
     },
+    signal: AbortSignal.timeout(120_000),
   });
   if (!resp.ok) {
     throw new Error(`Không thể tải tệp video kết quả từ Gemini Files API (Mã HTTP ${resp.status}).`);
@@ -934,6 +951,7 @@ class KlingAiVideoProvider implements VideoGenerationProvider {
           Authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(60_000),
       });
       const rawText = await resp.text().catch(() => "");
       let parsed: {
@@ -1015,6 +1033,7 @@ class KlingAiVideoProvider implements VideoGenerationProvider {
         await new Promise((r) => setTimeout(r, 5000));
         const statusResp = await fetch(pollEndpoint, {
           headers: { Authorization: `Bearer ${apiKey}` },
+          signal: AbortSignal.timeout(30_000),
         });
         if (!statusResp.ok) continue;
         const statusJson = (await statusResp.json()) as {
@@ -1034,8 +1053,32 @@ class KlingAiVideoProvider implements VideoGenerationProvider {
               detail: "Kling AI hoàn tất nhưng không tìm thấy đường dẫn tệp MP4.",
             };
           }
-          const dlResp = await fetch(videoUrl);
+          const dlParsed = new URL(videoUrl);
+          if (dlParsed.protocol !== "https:") {
+            return {
+              outcome: "failed",
+              status: 502,
+              detail: "Từ chối tải video từ đường dẫn không sử dụng HTTPS.",
+            };
+          }
+          const dlResp = await fetch(videoUrl, {
+            signal: AbortSignal.timeout(120_000),
+          });
+          if (!dlResp.ok) {
+            return {
+              outcome: "failed",
+              status: dlResp.status,
+              detail: `Không thể tải video MP4 từ Kling CDN (HTTP ${dlResp.status}).`,
+            };
+          }
           const buf = Buffer.from(await dlResp.arrayBuffer());
+          if (buf.byteLength < 1000) {
+            return {
+              outcome: "failed",
+              status: 502,
+              detail: "Tệp video tải về từ Kling AI quá nhỏ hoặc không hợp lệ.",
+            };
+          }
           const outPath = path.join(
             DIRS.generatedScenes,
             `scene_kling_${uuidv4().slice(0, 10)}.mp4`
@@ -1227,13 +1270,15 @@ class KlingAiVideoProvider implements VideoGenerationProvider {
 
     if (sawRiskControl) {
       throw new Error(
-        `Hệ thống kiểm duyệt an toàn hình ảnh của Kling AI (Risk Control) đã từ chối mẫu trang phục này sau khi thử tất cả chế độ đa ảnh & thử đồ ảo (${lastErrorDetail}). Để bảo toàn nguyên tắc không tự bịa sản phẩm khác, vui lòng sử dụng ảnh sản phẩm chụp trải phẳng hoặc góc chụp thời trang kín đáo hơn.`
+        `Hệ thống kiểm duyệt an toàn hình ảnh của Kling AI (Risk Control) đã từ chối mẫu trang phục này sau khi thử tất cả chế độ đa ảnh & thử đồ ảo (${sanitizeProviderErrorMessage(
+          lastErrorDetail
+        )}). Để bảo toàn nguyên tắc không tự bịa sản phẩm khác, vui lòng sử dụng ảnh sản phẩm chụp trải phẳng hoặc góc chụp thời trang kín đáo hơn.`
       );
     }
 
     throw new Error(
       `Lỗi gọi API Kling AI tại api-singapore.klingai.com (Mã HTTP ${lastErrorStatus}): ${
-        lastErrorDetail.slice(0, 200) ||
+        sanitizeProviderErrorMessage(lastErrorDetail).slice(0, 200) ||
         "Vui lòng kiểm tra khóa API hoặc hạn mức Kling AI."
       }`
     );
@@ -1264,6 +1309,7 @@ export async function verifyKlingSingaporeApiKey(rawKey: string): Promise<{
       Authorization: `Bearer ${cleanKey}`,
       "Content-Type": "application/json",
     },
+    signal: AbortSignal.timeout(20_000),
   });
 
   const rawBody = await resp.text().catch(() => "");
@@ -1292,6 +1338,7 @@ export async function verifyKlingSingaporeApiKey(rawKey: string): Promise<{
           Authorization: `Bearer ${cleanKey}`,
           "Content-Type": "application/json",
         },
+        signal: AbortSignal.timeout(20_000),
       }
     );
     const listText = await listResp.text().catch(() => "");

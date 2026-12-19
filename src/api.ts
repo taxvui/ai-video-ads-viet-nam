@@ -33,68 +33,143 @@ export interface BootstrapPayload {
   };
 }
 
+export const AUTH_REQUIRED_EVENT = "ai-ads-auth-required";
+
+export class ApiError extends Error {
+  public readonly status: number;
+
+  public constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+export interface HealthResponse {
+  status: string;
+  authRequired?: boolean;
+  authMode?: string;
+  db?: { ok: boolean };
+}
+
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  authRequired: boolean;
+  authMode: string;
+}
+
+function shouldEmitAuthEvent(url: string): boolean {
+  const path = url.split("?")[0];
+  return path !== "/api/auth/login" && path !== "/api/auth/status";
+}
+
+function apiFetch(url: string, init?: RequestInit): Promise<Response> {
+  return fetch(url, {
+    ...init,
+    credentials: "same-origin",
+  }).then((resp) => {
+    if (
+      resp.status === 401 &&
+      shouldEmitAuthEvent(url) &&
+      typeof window !== "undefined"
+    ) {
+      window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT));
+    }
+    return resp;
+  });
+}
+
 async function handleJson<T>(resp: Response): Promise<T> {
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(
-      (data as { error?: string }).error || `Yêu cầu thất bại (Mã ${resp.status})`
+    throw new ApiError(
+      (data as { error?: string }).error || `Yêu cầu thất bại (Mã ${resp.status})`,
+      resp.status
     );
   }
   return data as T;
 }
 
 export const api = {
+  getHealth(): Promise<HealthResponse> {
+    return apiFetch("/api/health").then((r) => handleJson<HealthResponse>(r));
+  },
+
+  getAuthStatus(): Promise<AuthStatusResponse> {
+    return apiFetch("/api/auth/status").then((r) =>
+      handleJson<AuthStatusResponse>(r)
+    );
+  },
+
+  loginAdmin(password: string): Promise<{ ok: boolean }> {
+    return apiFetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    }).then((r) => handleJson<{ ok: boolean }>(r));
+  },
+
+  logoutAdmin(): Promise<{ ok: boolean }> {
+    return apiFetch("/api/auth/logout", {
+      method: "POST",
+    }).then((r) => handleJson<{ ok: boolean }>(r));
+  },
+
   getBootstrap(): Promise<BootstrapPayload> {
-    return fetch("/api/bootstrap").then((r) => handleJson<BootstrapPayload>(r));
+    return apiFetch("/api/bootstrap").then((r) =>
+      handleJson<BootstrapPayload>(r)
+    );
   },
 
   createCharacter(formData: FormData): Promise<{ character: AICharacter }> {
-    return fetch("/api/characters", { method: "POST", body: formData }).then((r) =>
-      handleJson<{ character: AICharacter }>(r)
+    return apiFetch("/api/characters", { method: "POST", body: formData }).then(
+      (r) => handleJson<{ character: AICharacter }>(r)
     );
   },
 
   toggleCharacterFavorite(id: string): Promise<{ character: AICharacter }> {
-    return fetch(`/api/characters/${id}/favorite`, { method: "PATCH" }).then((r) =>
-      handleJson<{ character: AICharacter }>(r)
+    return apiFetch(`/api/characters/${id}/favorite`, { method: "PATCH" }).then(
+      (r) => handleJson<{ character: AICharacter }>(r)
     );
   },
 
   deleteCharacter(id: string): Promise<{ ok: boolean }> {
-    return fetch(`/api/characters/${id}`, { method: "DELETE" }).then((r) =>
+    return apiFetch(`/api/characters/${id}`, { method: "DELETE" }).then((r) =>
       handleJson<{ ok: boolean }>(r)
     );
   },
 
   createOutfit(formData: FormData): Promise<{ outfit: AIOutfit }> {
-    return fetch("/api/outfits", { method: "POST", body: formData }).then((r) =>
-      handleJson<{ outfit: AIOutfit }>(r)
+    return apiFetch("/api/outfits", { method: "POST", body: formData }).then(
+      (r) => handleJson<{ outfit: AIOutfit }>(r)
     );
   },
 
   toggleOutfitFavorite(id: string): Promise<{ outfit: AIOutfit }> {
-    return fetch(`/api/outfits/${id}/favorite`, { method: "PATCH" }).then((r) =>
-      handleJson<{ outfit: AIOutfit }>(r)
+    return apiFetch(`/api/outfits/${id}/favorite`, { method: "PATCH" }).then(
+      (r) => handleJson<{ outfit: AIOutfit }>(r)
     );
   },
 
   deleteOutfit(id: string): Promise<{ ok: boolean }> {
-    return fetch(`/api/outfits/${id}`, { method: "DELETE" }).then((r) =>
+    return apiFetch(`/api/outfits/${id}`, { method: "DELETE" }).then((r) =>
       handleJson<{ ok: boolean }>(r)
     );
   },
 
   uploadLogo(formData: FormData): Promise<{ logo: BrandLogo }> {
-    return fetch("/api/logos", { method: "POST", body: formData }).then((r) =>
+    return apiFetch("/api/logos", { method: "POST", body: formData }).then((r) =>
       handleJson<{ logo: BrandLogo }>(r)
     );
   },
 
   updateLogoDefaults(
     id: string,
-    payload: Partial<Pick<BrandLogo, "name" | "brandName" | "defaultPosition" | "defaultScalePercent">>
+    payload: Partial<
+      Pick<BrandLogo, "name" | "brandName" | "defaultPosition" | "defaultScalePercent">
+    >
   ): Promise<{ logo: BrandLogo }> {
-    return fetch(`/api/logos/${id}`, {
+    return apiFetch(`/api/logos/${id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -102,25 +177,26 @@ export const api = {
   },
 
   deleteLogo(id: string): Promise<{ ok: boolean }> {
-    return fetch(`/api/logos/${id}`, { method: "DELETE" }).then((r) =>
+    return apiFetch(`/api/logos/${id}`, { method: "DELETE" }).then((r) =>
       handleJson<{ ok: boolean }>(r)
     );
   },
 
   createProduct(formData: FormData): Promise<{ product: ProductItem }> {
-    return fetch("/api/products", { method: "POST", body: formData }).then((r) =>
-      handleJson<{ product: ProductItem }>(r)
+    return apiFetch("/api/products", { method: "POST", body: formData }).then(
+      (r) => handleJson<{ product: ProductItem }>(r)
     );
   },
 
   updateProduct(id: string, formData: FormData): Promise<{ product: ProductItem }> {
-    return fetch(`/api/products/${id}`, { method: "PUT", body: formData }).then((r) =>
-      handleJson<{ product: ProductItem }>(r)
-    );
+    return apiFetch(`/api/products/${id}`, {
+      method: "PUT",
+      body: formData,
+    }).then((r) => handleJson<{ product: ProductItem }>(r));
   },
 
   deleteProduct(id: string): Promise<{ ok: boolean }> {
-    return fetch(`/api/products/${id}`, { method: "DELETE" }).then((r) =>
+    return apiFetch(`/api/products/${id}`, { method: "DELETE" }).then((r) =>
       handleJson<{ ok: boolean }>(r)
     );
   },
@@ -132,7 +208,7 @@ export const api = {
     const fd = new FormData();
     fd.append("image", file);
     if (nameHint) fd.append("nameHint", nameHint);
-    return fetch("/api/ai/recognize-product", {
+    return apiFetch("/api/ai/recognize-product", {
       method: "POST",
       body: fd,
     }).then((r) => handleJson<{ recognition: ProductRecognitionResult }>(r));
@@ -144,7 +220,7 @@ export const api = {
     brandPronunciation?: string;
     pauseStyle?: string;
   }): Promise<{ normalizedText: string }> {
-    return fetch("/api/tts/normalize", {
+    return apiFetch("/api/tts/normalize", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -157,7 +233,7 @@ export const api = {
     providerUsed: string;
     voiceName: string;
   }> {
-    return fetch("/api/tts/preview", {
+    return apiFetch("/api/tts/preview", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -175,26 +251,32 @@ export const api = {
     script: AdScriptStructure;
     scenes: VideoScene[];
   }> {
-    return fetch("/api/ai/draft-script", {
+    return apiFetch("/api/ai/draft-script", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    }).then((r) => handleJson<{ script: AdScriptStructure; scenes: VideoScene[] }>(r));
+    }).then((r) =>
+      handleJson<{ script: AdScriptStructure; scenes: VideoScene[] }>(r)
+    );
   },
 
   generateScriptWithAI(payload: Record<string, unknown>): Promise<{
     script: AdScriptStructure;
     scenes: VideoScene[];
   }> {
-    return fetch("/api/ai/generate-script", {
+    return apiFetch("/api/ai/generate-script", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    }).then((r) => handleJson<{ script: AdScriptStructure; scenes: VideoScene[] }>(r));
+    }).then((r) =>
+      handleJson<{ script: AdScriptStructure; scenes: VideoScene[] }>(r)
+    );
   },
 
-  createFullProject(payload: Record<string, unknown>): Promise<{ project: VideoProject }> {
-    return fetch("/api/projects", {
+  createFullProject(
+    payload: Record<string, unknown>
+  ): Promise<{ project: VideoProject }> {
+    return apiFetch("/api/projects", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -204,18 +286,22 @@ export const api = {
   createQuickProject(
     formData: FormData
   ): Promise<{ project: VideoProject; product: ProductItem }> {
-    return fetch("/api/projects/quick", {
+    return apiFetch("/api/projects/quick", {
       method: "POST",
       body: formData,
-    }).then((r) => handleJson<{ project: VideoProject; product: ProductItem }>(r));
+    }).then((r) =>
+      handleJson<{ project: VideoProject; product: ProductItem }>(r)
+    );
   },
 
   getProjects(): Promise<{
     projects: VideoProject[];
     queue: BootstrapPayload["queue"];
   }> {
-    return fetch("/api/projects").then((r) =>
-      handleJson<{ projects: VideoProject[]; queue: BootstrapPayload["queue"] }>(r)
+    return apiFetch("/api/projects").then((r) =>
+      handleJson<{ projects: VideoProject[]; queue: BootstrapPayload["queue"] }>(
+        r
+      )
     );
   },
 
@@ -223,7 +309,7 @@ export const api = {
     id: string,
     payload?: Record<string, unknown>
   ): Promise<{ project: VideoProject }> {
-    return fetch(`/api/projects/${id}/retry`, {
+    return apiFetch(`/api/projects/${id}/retry`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload || {}),
@@ -235,7 +321,7 @@ export const api = {
     sceneId: string,
     patch?: Record<string, unknown>
   ): Promise<{ project: VideoProject }> {
-    return fetch(`/api/projects/${projectId}/scenes/${sceneId}/regenerate`, {
+    return apiFetch(`/api/projects/${projectId}/scenes/${sceneId}/regenerate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch || {}),
@@ -246,7 +332,7 @@ export const api = {
     projectId: string,
     payload: Record<string, unknown>
   ): Promise<{ project: VideoProject }> {
-    return fetch(`/api/projects/${projectId}/editor`, {
+    return apiFetch(`/api/projects/${projectId}/editor`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -257,7 +343,7 @@ export const api = {
     projectId: string,
     platformId: ExportPlatformPresetId
   ): Promise<{ exportRecord: ExportedVideoRecord }> {
-    return fetch(`/api/projects/${projectId}/export-platform`, {
+    return apiFetch(`/api/projects/${projectId}/export-platform`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ platformId }),
@@ -265,7 +351,7 @@ export const api = {
   },
 
   deleteProject(id: string): Promise<{ ok: boolean }> {
-    return fetch(`/api/projects/${id}`, { method: "DELETE" }).then((r) =>
+    return apiFetch(`/api/projects/${id}`, { method: "DELETE" }).then((r) =>
       handleJson<{ ok: boolean }>(r)
     );
   },
@@ -273,7 +359,7 @@ export const api = {
   saveSettings(
     payload: Record<string, unknown>
   ): Promise<{ settings: AccountSettingsPublic }> {
-    return fetch("/api/settings", {
+    return apiFetch("/api/settings", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -281,7 +367,7 @@ export const api = {
   },
 
   testGeminiKey(geminiApiKey?: string): Promise<{ ok: boolean; message: string }> {
-    return fetch("/api/settings/test-gemini", {
+    return apiFetch("/api/settings/test-gemini", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ geminiApiKey }),
@@ -289,7 +375,7 @@ export const api = {
   },
 
   testVieneuKey(vieneuApiKey?: string): Promise<{ ok: boolean; message: string }> {
-    return fetch("/api/settings/test-vieneu", {
+    return apiFetch("/api/settings/test-vieneu", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ vieneuApiKey }),
@@ -297,7 +383,7 @@ export const api = {
   },
 
   testKlingKey(klingApiKey?: string): Promise<{ ok: boolean; message: string }> {
-    return fetch("/api/settings/test-kling", {
+    return apiFetch("/api/settings/test-kling", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ klingApiKey }),
@@ -314,7 +400,7 @@ export const api = {
       kind: string;
     }>;
   }> {
-    return fetch("/api/vieneu/voices").then((r) =>
+    return apiFetch("/api/vieneu/voices").then((r) =>
       handleJson<{
         voices: Array<{
           id: string;
